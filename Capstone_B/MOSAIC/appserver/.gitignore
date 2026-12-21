@@ -1,5 +1,9 @@
 .env
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 *.pyo
 .Python
+.pytest_cache/
+.refine_cache/
