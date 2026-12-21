@@ -1,0 +1,25 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ['--maxkb=1024']
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.2
+    hooks:
+      - id: ruff
+        args: ['--select=E9,F63,F7,F82']
+
+  - repo: local
+    hooks:
+      - id: block-env-and-api-secrets
+        name: Block .env files and hardcoded API/DB secrets
+        language: python
+        entry: 'python -c "import pathlib, re, sys; pat = re.compile(r''(AIza[0-9A-Za-z_-]{20,}|mongodb\+srv://|ghp_[0-9A-Za-z]{20,}|sk-[0-9A-Za-z]{20,}|BEGIN [A-Z ]*PRIVATE KEY)''); bad = [f + '': forbidden .env file'' for f in sys.argv[1:] if pathlib.Path(f).name == ''.env'' or pathlib.Path(f).name.endswith(''.env.local'')]; bad += [f + '': matched secret pattern'' for f in sys.argv[1:] if pathlib.Path(f).is_file() and pat.search(pathlib.Path(f).read_text(encoding=''utf-8'', errors=''ignore''))]; [print(b, file=sys.stderr) for b in bad]; sys.exit(1 if bad else 0)"'
+        types: [text]
+        pass_filenames: true
