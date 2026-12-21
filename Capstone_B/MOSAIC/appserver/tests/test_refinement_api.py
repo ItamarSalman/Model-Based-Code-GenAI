@@ -1082,6 +1082,36 @@ class TestResetRefinement(_RefinementAPITestCase):
             503,
         )
 
+    def test_revert_reset_and_chat_share_case_insensitive_lock(self) -> None:
+        v2_id = self._seed_refined_v2()
+        upper_id = v2_id.upper()
+        client = _build_test_app(self.coll).test_client()
+
+        self.assertTrue(refinement_api._try_acquire_refinement(v2_id))
+        try:
+            self.assertEqual(
+                client.post(f"/refine/{upper_id}/revert", json={"user_id": self.user_id}).status_code,
+                409,
+            )
+            self.assertEqual(
+                client.post(f"/refine/{upper_id}/reset", json={"user_id": self.user_id}).status_code,
+                409,
+            )
+            self.assertEqual(
+                client.post(
+                    f"/refine/{upper_id}/chat",
+                    json={"user_id": self.user_id, "message": "concurrent"},
+                ).status_code,
+                409,
+            )
+        finally:
+            refinement_api._release_refinement(upper_id)
+
+        self.assertEqual(len(refinement_api._ACTIVE_REFINEMENTS), 0)
+        resp = client.post(f"/refine/{v2_id}/revert", json={"user_id": self.user_id})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(refinement_api._ACTIVE_REFINEMENTS), 0)
+
 
 class TestDownloadOriginal(_RefinementAPITestCase):
     """Area 6: GET /refine/<opl_id>/download-original."""
@@ -1094,6 +1124,9 @@ class TestDownloadOriginal(_RefinementAPITestCase):
             ("", "generated_project_original.zip"),
             (".hidden", ".hidden_original.zip"),
             ("פרויקט_שלנו.opl", "פרויקט_שלנו_original.zip"),
+            ("../../evil/foo.opl", "foo_original.zip"),
+            (r"C:\evil\bar.zip", "bar_original.zip"),
+            ("..", "generated_project_original.zip"),
         ]
         client = _build_test_app(self.coll).test_client()
 

@@ -70,18 +70,20 @@ def _get_refinement_service(db: DBconnection) -> RefinementService:
 
 
 def _try_acquire_refinement(opl_id: str) -> bool:
-    """Atomically reserve an active refinement slot for ``opl_id``."""
+    """Atomically reserve an active refinement slot for ``opl_id`` (case-insensitive)."""
+    key = opl_id.lower()
     with _ACTIVE_REFINEMENTS_LOCK:
-        if opl_id in _ACTIVE_REFINEMENTS:
+        if key in _ACTIVE_REFINEMENTS:
             return False
-        _ACTIVE_REFINEMENTS.add(opl_id)
+        _ACTIVE_REFINEMENTS.add(key)
         return True
 
 
 def _release_refinement(opl_id: str) -> None:
     """Idempotently release the active refinement slot for ``opl_id``."""
+    key = opl_id.lower()
     with _ACTIVE_REFINEMENTS_LOCK:
-        _ACTIVE_REFINEMENTS.discard(opl_id)
+        _ACTIVE_REFINEMENTS.discard(key)
 
 
 def _error_response(res: dict[str, Any]) -> tuple[Response, int]:
@@ -91,13 +93,21 @@ def _error_response(res: dict[str, Any]) -> tuple[Response, int]:
     return jsonify({"success": False, "message": message}), status
 
 
+def _basename_only(file_name: str) -> str:
+    """Strip any POSIX/Windows directory prefixes while preserving UTF-8/Hebrew names."""
+    raw = (file_name or "").strip().replace("\\", "/")
+    base = raw.rsplit("/", 1)[-1].strip()
+    return "" if base in ("", ".", "..") else base
+
+
 def _normalize_zip_filename(file_name: str) -> str:
     """Ensure a download filename ends with ``.zip`` while preserving UTF-8/Hebrew names."""
-    name = (file_name or "").strip()
+    name = _basename_only(file_name)
     if not name:
         return "generated_project.zip"
     if name.lower().endswith(".zip"):
-        return name
+        stem = name[:-4]
+        return name if stem and stem not in (".", "..") else "generated_project.zip"
     if "." in name:
         stem = name.rsplit(".", 1)[0]
         if stem:
@@ -107,12 +117,12 @@ def _normalize_zip_filename(file_name: str) -> str:
 
 def _normalize_original_zip_filename(file_name: str) -> str:
     """Return ``<stem>_original.zip``, handling empty, ``.zip``, ``.opl``, and dotfiles."""
-    name = (file_name or "").strip()
+    name = _basename_only(file_name)
     if not name:
         return "generated_project_original.zip"
     if name.lower().endswith(".zip"):
         stem = name[:-4]
-        if not stem:
+        if not stem or stem in (".", ".."):
             return "generated_project_original.zip"
     elif "." in name:
         candidate = name.rsplit(".", 1)[0]
@@ -253,12 +263,35 @@ def revert_refinement(opl_id: str):
     """Revert the last refinement iteration and cache the restored project zip."""
     start_message("refinementAPI", f"Revert last refinement for {opl_id}")
 
+    if current_app.extensions.get("opl_collection") is None:
+        return jsonify({"success": False, "message": "Database not configured"}), 503
+
     raw_body = request.get_json(silent=True)
     body = raw_body if isinstance(raw_body, dict) else {}
     raw_user_id = body.get("user_id")
     user_id = raw_user_id.strip() if isinstance(raw_user_id, str) else ""
 
-    res = _get_db().revert_last_refinement(opl_id, user_id)
+    if not ObjectId.is_valid(opl_id):
+        return jsonify({"success": False, "message": f"Invalid opl_id: {opl_id}"}), 400
+    if not user_id:
+        return jsonify({"success": False, "message": "user_id is required"}), 400
+
+    if not _try_acquire_refinement(opl_id):
+        error_message("refinementAPI", f"Refinement already in progress for {opl_id}")
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "message": "A refinement is already in progress for this project.",
+                }
+            ),
+            409,
+        )
+
+    try:
+        res = _get_db().revert_last_refinement(opl_id, user_id)
+    finally:
+        _release_refinement(opl_id)
     if res.get("status") != "success":
         error_message("refinementAPI", f"Revert failed for {opl_id}: {res.get('message')}")
         return _error_response(res)
@@ -302,12 +335,35 @@ def reset_refinement(opl_id: str):
     """Reset the project back to iteration 0 (original generated code)."""
     start_message("refinementAPI", f"Reset refinement to original for {opl_id}")
 
+    if current_app.extensions.get("opl_collection") is None:
+        return jsonify({"success": False, "message": "Database not configured"}), 503
+
     raw_body = request.get_json(silent=True)
     body = raw_body if isinstance(raw_body, dict) else {}
     raw_user_id = body.get("user_id")
     user_id = raw_user_id.strip() if isinstance(raw_user_id, str) else ""
 
-    res = _get_db().reset_to_original_code(opl_id, user_id)
+    if not ObjectId.is_valid(opl_id):
+        return jsonify({"success": False, "message": f"Invalid opl_id: {opl_id}"}), 400
+    if not user_id:
+        return jsonify({"success": False, "message": "user_id is required"}), 400
+
+    if not _try_acquire_refinement(opl_id):
+        error_message("refinementAPI", f"Refinement already in progress for {opl_id}")
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "message": "A refinement is already in progress for this project.",
+                }
+            ),
+            409,
+        )
+
+    try:
+        res = _get_db().reset_to_original_code(opl_id, user_id)
+    finally:
+        _release_refinement(opl_id)
     if res.get("status") != "success":
         error_message("refinementAPI", f"Reset failed for {opl_id}: {res.get('message')}")
         return _error_response(res)
