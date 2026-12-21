@@ -10,15 +10,19 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 APPSERVER_ROOT = Path(__file__).resolve().parent.parent
 if str(APPSERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(APPSERVER_ROOT))
 
-from agent.refinement.verifier import ProjectVerifier  # noqa: E402
+from agent.refinement.verifier import ProjectVerifier, _cache_key_lock  # noqa: E402
 from agent.refinement.workspace import (  # noqa: E402
     PROTECTED_FILES,
     RefinementWorkspace,
@@ -632,6 +636,99 @@ class TestProjectVerifierOffline(unittest.TestCase):
             self.assertFalse(res["passed"])
             self.assertFalse(res["backend_boot_ok"])
             self.assertIn("boom", res["details"]["boot_log_tail"])
+        finally:
+            shutil.rmtree(tmp_cache, ignore_errors=True)
+
+    def test_cache_key_lock_serializes_concurrent_threads_and_handles_timeout(self) -> None:
+        tmp_cache = Path(tempfile.mkdtemp(prefix="mosaic_test_lock_cache_"))
+        try:
+            active = 0
+            max_active = 0
+            counter_lock = threading.Lock()
+            order: list[str] = []
+
+            def worker(label: str) -> None:
+                nonlocal active, max_active
+                with _cache_key_lock(tmp_cache, "node_abc", timeout=5.0):
+                    with counter_lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                        order.append(f"enter-{label}")
+                    time.sleep(0.15)
+                    with counter_lock:
+                        order.append(f"exit-{label}")
+                        active -= 1
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(worker, "1")
+                f2 = pool.submit(worker, "2")
+                f1.result(timeout=10)
+                f2.result(timeout=10)
+
+            self.assertEqual(max_active, 1)
+            self.assertEqual(len(order), 4)
+            self.assertTrue(order[1].startswith("exit-"))
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def holder() -> None:
+                with _cache_key_lock(tmp_cache, "node_timeout", timeout=5.0):
+                    entered.set()
+                    release.wait(timeout=5.0)
+
+            t = threading.Thread(target=holder)
+            t.start()
+            try:
+                self.assertTrue(entered.wait(timeout=2.0))
+                with self.assertRaises(TimeoutError):
+                    with _cache_key_lock(tmp_cache, "node_timeout", timeout=0.15):
+                        pass
+            finally:
+                release.set()
+                t.join(timeout=5.0)
+        finally:
+            shutil.rmtree(tmp_cache, ignore_errors=True)
+
+    def test_concurrent_backend_cache_miss_builds_venv_once(self) -> None:
+        tmp_cache = Path(tempfile.mkdtemp(prefix="mosaic_test_concurrent_venv_"))
+        try:
+            files = _minimal_project_files(
+                app_py='raise RuntimeError("boom")\n',
+                requirements_txt="",
+                extra_files=_offline_flask_stub_files(),
+            )
+            zip_bytes = _make_zip(files)
+            venv_calls = 0
+            count_lock = threading.Lock()
+            real_run = subprocess.run
+
+            def counting_run(cmd, *args, **kwargs):
+                nonlocal venv_calls
+                if isinstance(cmd, (list, tuple)) and "-m" in cmd and "venv" in cmd:
+                    with count_lock:
+                        venv_calls += 1
+                    time.sleep(0.1)
+                return real_run(cmd, *args, **kwargs)
+
+            def run_once():
+                verifier = ProjectVerifier(cache_dir=tmp_cache, boot_timeout=15)
+                with RefinementWorkspace(zip_bytes) as ws:
+                    return verifier.verify_project(ws, run_build=False, run_backend_boot=True)
+
+            with mock.patch("agent.refinement.verifier.subprocess.run", side_effect=counting_run):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(run_once)
+                    f2 = pool.submit(run_once)
+                    r1 = f1.result(timeout=60)
+                    r2 = f2.result(timeout=60)
+
+            self.assertEqual(venv_calls, 1)
+            hits = sorted([r1["details"]["venv_cache_hit"], r2["details"]["venv_cache_hit"]])
+            self.assertEqual(hits, [False, True])
+            self.assertIn("boom", r1["details"]["boot_log_tail"])
+            self.assertIn("boom", r2["details"]["boot_log_tail"])
+            self.assertTrue(list((tmp_cache / "venv_cache").glob("*/.ready")))
         finally:
             shutil.rmtree(tmp_cache, ignore_errors=True)
 
