@@ -24,6 +24,7 @@ ZIP_SCHEMA = {
     "zip_bytes": bytes,
     "filename": str,
     "user_id": str,
+    "version_suffix": str,
     "expires_at": float,
 }
 class ZIPCache:
@@ -50,7 +51,13 @@ class ZIPCache:
             self._cache.pop(key, None)
 
 
-    def store_zip(self, zip_bytes: bytes, filename: str, user_id: str) -> str:
+    def store_zip(
+        self,
+        zip_bytes: bytes,
+        filename: str,
+        user_id: str,
+        version_suffix: str | None = None,
+    ) -> str:
         """
             Store a generated zip
 
@@ -58,6 +65,7 @@ class ZIPCache:
                 - zip_bytes: The bytes of the generated zip
                 - filename: The filename of the generated zip
                 - user_id: The user id of the requesting user
+                - version_suffix: Optional version label (e.g. "v1") for launch folder naming
 
             returns:
                 - str: The download id of the generated zip
@@ -75,6 +83,7 @@ class ZIPCache:
             save_zip["zip_bytes"] = zip_bytes
             save_zip["filename"] = filename
             save_zip["user_id"] = user_id
+            save_zip["version_suffix"] = version_suffix
             save_zip["expires_at"] = now + TTL_SECONDS
             self._cache[download_id] = save_zip
         return download_id
@@ -110,4 +119,11 @@ class ZIPCache:
             if entry is None or entry["user_id"] != user_id:
                 return None
 
-            return {"zip_bytes": entry["zip_bytes"], "filename": entry["filename"]}
+            return {
+                "zip_bytes": entry["zip_bytes"],
+                "filename": entry["filename"],
+                "version_suffix": entry.get("version_suffix"),
+            }
+
+
+ZIP_CACHE = ZIPCache()
