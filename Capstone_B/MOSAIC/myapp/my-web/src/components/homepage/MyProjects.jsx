@@ -502,7 +502,7 @@ const MyProjects = () => {
                                     {activeTab === "refine" && selectedProject?.has_generated_code ? (
                                         <div className="flex min-h-0 flex-1 flex-col">
                                             <RefinementChat
-                                                key={selectedProject.id}
+                                                key={`${selectedProject.id}-${userId}`}
                                                 oplId={selectedProject.id}
                                                 userId={userId}
                                                 filename={toZipFilename(selectedProject.file_name)}

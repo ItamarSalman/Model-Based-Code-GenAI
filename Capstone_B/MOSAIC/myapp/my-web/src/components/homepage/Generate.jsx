@@ -417,7 +417,7 @@ const Generate = () => {
     };
 
     return (
-        <div className="relative min-h-screen w-full overflow-hidden">
+        <div className="relative min-h-screen w-full overflow-x-clip">
             <div className="absolute inset-0 -z-10 bg-gradient-to-br from-[#faf7ff] via-[#fcfbff] to-[#f3f6ff]" />
             <div className="absolute top-[-10rem] right-[-5rem] h-[28rem] w-[28rem] rounded-full bg-pink-200/20 blur-3xl" />
             <div className="absolute bottom-[-8rem] left-[-6rem] h-[24rem] w-[24rem] rounded-full bg-violet-200/20 blur-3xl" />
@@ -580,7 +580,7 @@ const Generate = () => {
 
                             <div className="h-[640px] lg:sticky lg:top-8 lg:col-span-7 lg:h-[calc(100vh-10rem)] lg:max-h-[820px] lg:min-h-[540px]">
                                 <RefinementChat
-                                    key={oplId}
+                                    key={`${oplId}-${userId}`}
                                     oplId={oplId}
                                     userId={userId}
                                     filename={projectFileName}

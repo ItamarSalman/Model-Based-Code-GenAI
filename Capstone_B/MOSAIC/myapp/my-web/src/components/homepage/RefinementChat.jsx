@@ -30,7 +30,9 @@ const toZipFilename = (name) => {
     if (!name || typeof name !== "string") return "";
     const trimmed = name.trim();
     if (!trimmed) return "";
-    return trimmed.toLowerCase().endsWith(".zip") ? trimmed : `${trimmed}.zip`;
+    if (trimmed.toLowerCase().endsWith(".zip")) return trimmed;
+    const base = trimmed.includes(".") ? trimmed.replace(/\.[^.]+$/, "") : trimmed;
+    return `${base || trimmed}.zip`;
 };
 
 const triggerDownloadBlob = (blob, targetFilename) => {
@@ -200,13 +202,14 @@ const RefinementChat = ({
 
         try {
             const result = await downloadOriginalProject(oplId, userId, displayFilename);
+            if (!isMountedRef.current) return;
             if (!result?.blob) {
                 setErrorMessage("Original project archive is unavailable.");
                 return;
             }
             triggerDownloadBlob(result.blob, result.filename || displayFilename);
         } catch (err) {
-            if (err?.name !== "AbortError") {
+            if (isMountedRef.current && err?.name !== "AbortError") {
                 setErrorMessage(err?.message || "Failed to download original project.");
             }
         } finally {
@@ -225,13 +228,14 @@ const RefinementChat = ({
             const result = effectiveDownloadId
                 ? await downloadGeneratedProject(effectiveDownloadId, userId, displayFilename)
                 : await downloadStoredProject(oplId, userId, displayFilename);
+            if (!isMountedRef.current) return;
             if (!result?.blob) {
                 setErrorMessage("Project archive is unavailable.");
                 return;
             }
             triggerDownloadBlob(result.blob, result.filename || displayFilename);
         } catch (err) {
-            if (err?.name !== "AbortError") {
+            if (isMountedRef.current && err?.name !== "AbortError") {
                 setErrorMessage(err?.message || "Failed to download project archive.");
             }
         } finally {
