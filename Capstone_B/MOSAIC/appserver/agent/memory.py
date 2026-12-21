@@ -369,6 +369,16 @@ class DBconnection:
         has_original = bool(doc.get("has_original") or refinement_iterations > 0)
         can_revert = bool(active_iteration > 0 and previous_iteration is not None)
 
+        normalized_history: list[Any] = []
+        for item in doc.get("refinement_history") or []:
+            if isinstance(item, dict):
+                item_copy = dict(item)
+                if item_copy.get("event_type") == "refine":
+                    item_copy["has_screenshot"] = bool(item_copy.get("has_screenshot", False))
+                normalized_history.append(item_copy)
+            else:
+                normalized_history.append(item)
+
         return {
             "status": "success",
             "data": {
@@ -380,8 +390,59 @@ class DBconnection:
                 "has_original": has_original,
                 "can_revert": can_revert,
                 "evaluation": _extract_evaluation(doc),
-                "history": list(doc.get("refinement_history") or []),
+                "history": normalized_history,
             },
+        }
+
+    def get_refinement_screenshot(
+        self,
+        opl_id: str,
+        user_id: str,
+        iteration: int,
+    ) -> dict[str, Any]:
+        """Fetch stored PNG screenshot bytes for a single refinement iteration."""
+        opl_col, err = self._validate_opl_and_user(opl_id, user_id)
+        if err is not None:
+            return err
+
+        if not isinstance(iteration, int) or isinstance(iteration, bool) or iteration < 1:
+            return {
+                "status": "error",
+                "code": "invalid_iteration",
+                "message": "iteration must be a positive integer",
+            }
+
+        doc = opl_col.find_one(
+            {"_id": ObjectId(opl_id), "user_id": user_id},
+            {"refinement_screenshots": 1},
+        )
+        if not doc:
+            return {
+                "status": "error",
+                "code": "not_found",
+                "message": f"Project not found: {opl_id}",
+            }
+
+        for item in doc.get("refinement_screenshots") or []:
+            if not isinstance(item, dict):
+                continue
+            item_iter = item.get("iteration")
+            if isinstance(item_iter, bool) or item_iter != iteration:
+                continue
+            png_bytes = item.get("png_bytes")
+            if isinstance(png_bytes, (bytes, bytearray, memoryview)) and len(png_bytes) > 0:
+                return {
+                    "status": "success",
+                    "data": {
+                        "iteration": iteration,
+                        "png_bytes": bytes(png_bytes),
+                    },
+                }
+
+        return {
+            "status": "error",
+            "code": "not_found",
+            "message": f"Screenshot not found for iteration {iteration}",
         }
 
     def save_refinement_iteration(
@@ -391,6 +452,7 @@ class DBconnection:
         new_zip_bytes: bytes,
         history_entry: dict[str, Any],
         evaluation: dict[str, Any] | None = None,
+        screenshot_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         """Persist a new refinement iteration while retaining snapshot 0 and the previous active snapshot."""
         opl_col, err = self._validate_opl_and_user(opl_id, user_id)
@@ -466,11 +528,16 @@ class DBconnection:
             snapshots_to_store = [snap_0, prev_snap]
             previous_iteration = current_active
 
+        has_screenshot = bool(
+            isinstance(screenshot_bytes, (bytes, bytearray, memoryview))
+            and len(screenshot_bytes) > 0
+        )
         next_iteration = current_iterations + 1
         entry = dict(history_entry)
         entry["iteration"] = next_iteration
         entry["event_type"] = "refine"
         entry["reverted"] = False
+        entry["has_screenshot"] = has_screenshot
         entry.setdefault("timestamp", _iso_utc_now())
 
         set_fields: dict[str, Any] = {
@@ -490,9 +557,17 @@ class DBconnection:
 
         final_eval = _extract_evaluation({**doc, **set_fields})
 
+        push_fields: dict[str, Any] = {"refinement_history": entry}
+        if has_screenshot:
+            push_fields["refinement_screenshots"] = {
+                "iteration": next_iteration,
+                "png_bytes": bytes(screenshot_bytes),  # type: ignore[arg-type]
+                "created_at": now,
+            }
+
         opl_col.update_one(
             {"_id": ObjectId(opl_id), "user_id": user_id},
-            {"$set": set_fields, "$push": {"refinement_history": entry}},
+            {"$set": set_fields, "$push": push_fields},
         )
 
         return {
@@ -504,6 +579,7 @@ class DBconnection:
                 "revert_count": revert_count,
                 "can_revert": True,
                 "has_original": True,
+                "has_screenshot": has_screenshot,
                 "evaluation": final_eval,
                 "history_entry": entry,
             },

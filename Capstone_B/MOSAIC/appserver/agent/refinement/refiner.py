@@ -563,6 +563,7 @@ class RefinementService:
                 new_zip_bytes,
                 history_entry,
                 evaluation=evaluation,
+                screenshot_bytes=tools.last_screenshot_bytes,
             )
             if not isinstance(save_res, dict) or save_res.get("status") != "success":
                 save_msg = (
@@ -595,6 +596,7 @@ class RefinementService:
                 "download_id": download_id,
                 "filename": filename,
                 "evaluation": saved["evaluation"],
+                "has_screenshot": bool(saved.get("has_screenshot", False)),
             }
             yield done_payload
         except WorkspaceError as exc:
