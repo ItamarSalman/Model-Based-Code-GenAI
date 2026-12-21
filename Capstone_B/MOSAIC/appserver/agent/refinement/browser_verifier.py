@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import logging
 import os
@@ -277,6 +279,15 @@ def inspect_screenshot_with_gemini(
     }
 
 
+def _has_running_event_loop() -> bool:
+    """Return True when the current thread already has a running asyncio loop."""
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
 class BrowserVerifier:
     """Boot a MOSAIC workspace on ephemeral ports and inspect it with headless Chromium."""
 
@@ -302,7 +313,48 @@ class BrowserVerifier:
         vision_model: str | None = None,
         run_vision_audit: bool = True,
     ) -> dict[str, Any]:
-        """Run headless Chromium verification and optional Gemini Vision audit."""
+        """Run headless Chromium verification and optional Gemini Vision audit.
+
+        When called from a thread with an active asyncio event loop (such as
+        inside Google ADK tool execution), dispatch to a clean worker thread so
+        Playwright's Sync API does not raise an asyncio-loop error.
+        """
+        if _has_running_event_loop():
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="mosaic-playwright"
+            ) as executor:
+                return executor.submit(
+                    self._verify_in_browser_impl,
+                    workspace,
+                    user_request,
+                    node_modules_cache=node_modules_cache,
+                    venv_python=venv_python,
+                    timeout_seconds=timeout_seconds,
+                    vision_model=vision_model,
+                    run_vision_audit=run_vision_audit,
+                ).result()
+        return self._verify_in_browser_impl(
+            workspace,
+            user_request,
+            node_modules_cache=node_modules_cache,
+            venv_python=venv_python,
+            timeout_seconds=timeout_seconds,
+            vision_model=vision_model,
+            run_vision_audit=run_vision_audit,
+        )
+
+    def _verify_in_browser_impl(
+        self,
+        workspace: RefinementWorkspace,
+        user_request: str = "",
+        *,
+        node_modules_cache: Path | None = None,
+        venv_python: Path | None = None,
+        timeout_seconds: int = 30,
+        vision_model: str | None = None,
+        run_vision_audit: bool = True,
+    ) -> dict[str, Any]:
+        """Execute headless Chromium verification on the current thread."""
         sync_playwright = _import_sync_playwright()
         if sync_playwright is None:
             return _skipped_result("Browser verification skipped: Playwright is not installed.")
