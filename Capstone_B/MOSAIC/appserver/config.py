@@ -56,6 +56,7 @@ class Config:
             "gemini": {
                 "api_key": os.getenv("GEMINI_API_KEY"),
                 "model": os.getenv("GEMINI_MODEL") or "gemini-2.5-pro",
+                "vision_model": os.getenv("GEMINI_VISION_MODEL") or (os.getenv("GEMINI_MODEL") or "gemini-2.5-pro"),
                 "all_models": [
                     "gemini-3.5-flash",
                     "gemini-3.1-flash-lite",
