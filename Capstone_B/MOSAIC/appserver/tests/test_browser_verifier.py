@@ -57,6 +57,7 @@ EXPECTED_DONE_KEYS = frozenset(
         "download_id",
         "filename",
         "evaluation",
+        "has_screenshot",
     }
 )
 
@@ -607,7 +608,13 @@ class TestBrowserVerifierOffline(unittest.TestCase):
         done = done_events[0]
         self.assertEqual(set(done.keys()), EXPECTED_DONE_KEYS)
         self.assertNotIn("screenshot_bytes", done)
-        self.assertNotIn("has_screenshot", done)
+        self.assertIs(done["has_screenshot"], True)
+        stored_shots = fake_coll._doc.get("refinement_screenshots")
+        self.assertIsInstance(stored_shots, list)
+        self.assertEqual(len(stored_shots), 1)
+        self.assertEqual(stored_shots[0]["iteration"], 1)
+        self.assertEqual(stored_shots[0]["png_bytes"], fake_png)
+        self.assertIn("created_at", stored_shots[0])
         serialized_done = json.dumps(done)
         self.assertNotIn("PNG", serialized_done)
         self.assertNotIn("iVBOR", serialized_done)

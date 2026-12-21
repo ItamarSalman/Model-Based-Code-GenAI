@@ -56,6 +56,7 @@ EXPECTED_DONE_KEYS = frozenset(
         "download_id",
         "filename",
         "evaluation",
+        "has_screenshot",
     }
 )
 REQUIRED_HISTORY_EXCLUSIONS = (
@@ -865,6 +866,234 @@ class TestRefinementMemory(_DBConfigPatchMixin, unittest.TestCase):
         r_again = self.db.reset_to_original_code(self.opl_id, self.user_id)
         self.assertEqual(r_again["status"], "error")
         self.assertEqual(r_again["code"], "cannot_reset")
+
+    def test_save_refinement_iteration_with_and_without_screenshot(self) -> None:
+        png_1 = b"\x89PNG\r\n\x1a\niter1-bytes"
+        png_2 = bytearray(b"\x89PNG\r\n\x1a\niter2-bytes")
+        png_3 = memoryview(b"\x89PNG\r\n\x1a\niter3-bytes")
+
+        r1 = self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_1,
+            _make_history_entry("t1"),
+            self.eval_1,
+            screenshot_bytes=png_1,
+        )
+        self.assertEqual(r1["status"], "success")
+        self.assertIs(r1["data"]["has_screenshot"], True)
+        self.assertIs(r1["data"]["history_entry"]["has_screenshot"], True)
+
+        r2 = self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_2,
+            _make_history_entry("t2"),
+            self.eval_2,
+            screenshot_bytes=b"",
+        )
+        self.assertEqual(r2["status"], "success")
+        self.assertIs(r2["data"]["has_screenshot"], False)
+        self.assertIs(r2["data"]["history_entry"]["has_screenshot"], False)
+
+        r3 = self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_3,
+            _make_history_entry("t3"),
+            self.eval_3,
+            screenshot_bytes=None,
+        )
+        self.assertEqual(r3["status"], "success")
+        self.assertIs(r3["data"]["has_screenshot"], False)
+        self.assertIs(r3["data"]["history_entry"]["has_screenshot"], False)
+
+        r4 = self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_4,
+            _make_history_entry("t4"),
+            self.eval_4,
+            screenshot_bytes=png_2,
+        )
+        self.assertEqual(r4["status"], "success")
+        self.assertIs(r4["data"]["has_screenshot"], True)
+
+        r5 = self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_1,
+            _make_history_entry("t5"),
+            self.eval_1,
+            screenshot_bytes=png_3,  # type: ignore[arg-type]
+        )
+        self.assertEqual(r5["status"], "success")
+        self.assertIs(r5["data"]["has_screenshot"], True)
+
+        raw = self.coll.raw_doc(self.opl_id)
+        assert raw is not None
+        shots = raw["refinement_screenshots"]
+        self.assertEqual([s["iteration"] for s in shots], [1, 4, 5])
+        self.assertEqual(shots[0]["png_bytes"], png_1)
+        self.assertEqual(shots[1]["png_bytes"], bytes(png_2))
+        self.assertEqual(shots[2]["png_bytes"], bytes(png_3))
+        self.assertIn("created_at", shots[0])
+
+    def test_get_refinement_screenshot_happy_path_and_errors(self) -> None:
+        png_1 = b"\x89PNG\r\n\x1a\nshot-iter-1"
+        self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_1,
+            _make_history_entry("t1"),
+            self.eval_1,
+            screenshot_bytes=png_1,
+        )
+
+        # Happy path + pure inclusion projection.
+        res = self.db.get_refinement_screenshot(self.opl_id, self.user_id, 1)
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["data"], {"iteration": 1, "png_bytes": png_1})
+        self.assertEqual(self.coll.last_find_projection, {"refinement_screenshots": 1})
+
+        # Unconfigured DB.
+        unconfigured = DBconnection(db=None)
+        u_res = unconfigured.get_refinement_screenshot(self.opl_id, self.user_id, 1)
+        self.assertEqual(u_res["status"], "error")
+        self.assertEqual(u_res["code"], "not_configured")
+
+        # Invalid opl_id / empty user_id.
+        self.assertEqual(
+            self.db.get_refinement_screenshot("bad-id", self.user_id, 1)["code"],
+            "invalid_id",
+        )
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, "   ", 1)["code"],
+            "invalid_user_id",
+        )
+
+        # Invalid iteration (< 1, bool, non-int).
+        for bad_iter in (0, -3, True, False, "1"):
+            with self.subTest(iteration=bad_iter):
+                bad = self.db.get_refinement_screenshot(
+                    self.opl_id, self.user_id, bad_iter  # type: ignore[arg-type]
+                )
+                self.assertEqual(bad["status"], "error")
+                self.assertEqual(bad["code"], "invalid_iteration")
+
+        # Wrong user / missing project / missing iteration.
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.other_user_id, 1)["code"],
+            "not_found",
+        )
+        self.assertEqual(
+            self.db.get_refinement_screenshot(str(ObjectId()), self.user_id, 1)["code"],
+            "not_found",
+        )
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.user_id, 99)["code"],
+            "not_found",
+        )
+
+        # Non-dict, bool-iteration, and empty-bytes entries are safely ignored.
+        self.coll.update_one(
+            {"_id": ObjectId(self.opl_id)},
+            {
+                "$set": {
+                    "refinement_screenshots": [
+                        b"legacy-raw-bytes",
+                        {"iteration": True, "png_bytes": b"bool-iter"},
+                        {"iteration": 2, "png_bytes": b""},
+                        {"iteration": 3, "png_bytes": None},
+                        {"iteration": 2, "png_bytes": b"valid-iter-2"},
+                    ]
+                }
+            },
+        )
+        r_iter2 = self.db.get_refinement_screenshot(self.opl_id, self.user_id, 2)
+        self.assertEqual(r_iter2["status"], "success")
+        self.assertEqual(r_iter2["data"]["png_bytes"], b"valid-iter-2")
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.user_id, 3)["code"],
+            "not_found",
+        )
+
+    def test_screenshots_preserved_on_revert_and_reset(self) -> None:
+        png_1 = b"\x89PNG\r\n\x1a\nshot-1"
+        png_2 = b"\x89PNG\r\n\x1a\nshot-2"
+        self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_1,
+            _make_history_entry("r1"),
+            self.eval_1,
+            screenshot_bytes=png_1,
+        )
+        self.db.save_refinement_iteration(
+            self.opl_id,
+            self.user_id,
+            self.zip_2,
+            _make_history_entry("r2"),
+            self.eval_2,
+            screenshot_bytes=png_2,
+        )
+
+        self.assertEqual(self.db.revert_last_refinement(self.opl_id, self.user_id)["status"], "success")
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.user_id, 1)["data"]["png_bytes"],
+            png_1,
+        )
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.user_id, 2)["data"]["png_bytes"],
+            png_2,
+        )
+
+        self.assertEqual(self.db.reset_to_original_code(self.opl_id, self.user_id)["status"], "success")
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.user_id, 1)["data"]["png_bytes"],
+            png_1,
+        )
+        self.assertEqual(
+            self.db.get_refinement_screenshot(self.opl_id, self.user_id, 2)["data"]["png_bytes"],
+            png_2,
+        )
+
+    def test_get_refinement_history_normalizes_has_screenshot_and_legacy_entries(self) -> None:
+        legacy_refine = _make_history_entry("legacy turn")
+        legacy_refine["iteration"] = 1
+        legacy_refine["event_type"] = "refine"
+        legacy_refine["reverted"] = False
+
+        with_shot = _make_history_entry("shot turn")
+        with_shot["iteration"] = 2
+        with_shot["event_type"] = "refine"
+        with_shot["reverted"] = False
+        with_shot["has_screenshot"] = True
+
+        self.coll.update_one(
+            {"_id": ObjectId(self.opl_id)},
+            {
+                "$set": {
+                    "refinement_iterations": 2,
+                    "active_iteration": 2,
+                    "previous_iteration": 1,
+                    "has_original": True,
+                    "refinement_history": [legacy_refine, with_shot, "unexpected-non-dict"],
+                    "refinement_screenshots": [
+                        {"iteration": 2, "png_bytes": b"\x89PNG\r\n\x1a\nsecret"}
+                    ],
+                }
+            },
+        )
+
+        res = self.db.get_refinement_history(self.opl_id, self.user_id)
+        self.assertEqual(res["status"], "success")
+        self.assertNotIn("refinement_screenshots", res["data"])
+        self.assertFalse(_contains_bytes(res["data"]))
+        history = res["data"]["history"]
+        self.assertIs(history[0]["has_screenshot"], False)
+        self.assertIs(history[1]["has_screenshot"], True)
+        self.assertEqual(history[2], "unexpected-non-dict")
 
 
 class TestRefinementTools(unittest.TestCase):
