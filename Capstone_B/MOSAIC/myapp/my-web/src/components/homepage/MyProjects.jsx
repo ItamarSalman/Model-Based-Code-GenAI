@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getMyProjects, getProjectOpl, downloadStoredProject, launchStoredProjectInVscode } from "../../services/UserService";
+import { getMyProjects, getProjectOpl, downloadOriginalProject, downloadStoredProject, launchStoredProjectInVscode } from "../../services/UserService";
 import OpenInVscodeButton from "../OpenInVscodeButton";
 import RefinementChat from "./RefinementChat";
 
@@ -61,7 +61,7 @@ const MyProjects = () => {
     const [oplContent, setOplContent] = useState("");
     const [isOplLoading, setIsOplLoading] = useState(false);
     const [oplError, setOplError] = useState("");
-    const [downloadingId, setDownloadingId] = useState(null);
+    const [downloadingKey, setDownloadingKey] = useState(null);
     const [downloadError, setDownloadError] = useState("");
     const [userId] = useState(() => {
         try {
@@ -269,7 +269,7 @@ const MyProjects = () => {
             return;
         }
 
-        setDownloadingId(project.id);
+        setDownloadingKey(`${project.id}:updated`);
         setDownloadError("");
 
         try {
@@ -279,7 +279,38 @@ const MyProjects = () => {
         } catch (err) {
             setDownloadError(err.message || "Failed to download project");
         } finally {
-            setDownloadingId(null);
+            setDownloadingKey(null);
+        }
+    };
+
+    const handleDownloadOriginal = async (e, project) => {
+        e.stopPropagation();
+
+        if (!userIdRef.current) {
+            setDownloadError("Please log in to download");
+            return;
+        }
+
+        if (!project.has_generated_code) {
+            setDownloadError("No generated project available for this entry");
+            return;
+        }
+
+        setDownloadingKey(`${project.id}:original`);
+        setDownloadError("");
+
+        try {
+            const zipName = toZipFilename(project.file_name);
+            const { blob, filename } = await downloadOriginalProject(
+                project.id,
+                userIdRef.current,
+                zipName
+            );
+            downloadBlob(blob, filename || zipName);
+        } catch (err) {
+            setDownloadError(err.message || "Failed to download original project");
+        } finally {
+            setDownloadingKey(null);
         }
     };
 
@@ -413,28 +444,60 @@ const MyProjects = () => {
                                                                 })}
                                                             </div>
 
-                                                            <div className="flex flex-wrap gap-3">
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={(e) => handleDownload(e, project)}
-                                                                    disabled={
-                                                                        !project.has_generated_code ||
-                                                                        downloadingId === project.id
-                                                                    }
-                                                                    className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-6 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-200/40 transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
-                                                                >
-                                                                    {downloadingId === project.id
-                                                                        ? "downloading..."
-                                                                        : project.has_generated_code
-                                                                          ? "Download Project"
-                                                                          : "No project generated"}
-                                                                </button>
+                                                            <div className="flex flex-wrap gap-2.5">
+                                                                {(project.active_iteration || 0) > 0 ? (
+                                                                    <>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={(e) => handleDownload(e, project)}
+                                                                            disabled={
+                                                                                !project.has_generated_code ||
+                                                                                downloadingKey === `${project.id}:updated`
+                                                                            }
+                                                                            className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-200/40 transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
+                                                                        >
+                                                                            {downloadingKey === `${project.id}:updated`
+                                                                                ? "Downloading..."
+                                                                                : "Download Updated ZIP"}
+                                                                        </button>
+
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={(e) => handleDownloadOriginal(e, project)}
+                                                                            disabled={
+                                                                                !project.has_generated_code ||
+                                                                                downloadingKey === `${project.id}:original`
+                                                                            }
+                                                                            className="rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+                                                                        >
+                                                                            {downloadingKey === `${project.id}:original`
+                                                                                ? "Downloading..."
+                                                                                : "Download Original"}
+                                                                        </button>
+                                                                    </>
+                                                                ) : (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => handleDownloadOriginal(e, project)}
+                                                                        disabled={
+                                                                            !project.has_generated_code ||
+                                                                            downloadingKey === `${project.id}:original`
+                                                                        }
+                                                                        className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-violet-200/40 transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
+                                                                    >
+                                                                        {downloadingKey === `${project.id}:original`
+                                                                            ? "Downloading..."
+                                                                            : project.has_generated_code
+                                                                              ? "Download Original"
+                                                                              : "No project generated"}
+                                                                    </button>
+                                                                )}
 
                                                                 <button
                                                                     type="button"
                                                                     onClick={(e) => handleOpenRefine(e, project)}
                                                                     disabled={!project.has_generated_code}
-                                                                    className="rounded-2xl border border-violet-300 bg-violet-50 px-5 py-3 text-sm font-semibold text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-60"
+                                                                    className="rounded-2xl border border-violet-300 bg-violet-50 px-4 py-2.5 text-sm font-semibold text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-60"
                                                                 >
                                                                     Refine (Chat)
                                                                 </button>
@@ -447,6 +510,7 @@ const MyProjects = () => {
                                                                         )
                                                                     }
                                                                     disabled={!project.has_generated_code}
+                                                                    className="rounded-2xl border border-violet-300 bg-white px-4 py-2.5 text-sm font-semibold text-violet-700 transition hover:bg-violet-50 disabled:cursor-not-allowed disabled:opacity-60"
                                                                 />
                                                             </div>
                                                         </div>
@@ -506,7 +570,6 @@ const MyProjects = () => {
                                                 oplId={selectedProject.id}
                                                 userId={userId}
                                                 filename={toZipFilename(selectedProject.file_name)}
-                                                downloadId={null}
                                                 onProjectUpdated={(update) =>
                                                     handleProjectUpdated(selectedProject.id, update)
                                                 }
