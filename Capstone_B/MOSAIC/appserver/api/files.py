@@ -158,6 +158,7 @@ def get_my_projects(user_id: str):
             coll.find(
                 {"user_id": user_id},
                 {
+                    # Pure inclusion allowlist: binary blobs (including refinement_screenshots) are excluded.
                     "file_name": 1,
                     "created_at": 1,
                     "overall_score": 1,

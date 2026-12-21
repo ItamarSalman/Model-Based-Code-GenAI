@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import io
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import zipfile
@@ -57,6 +59,7 @@ EXPECTED_DONE_KEYS = frozenset(
         "download_id",
         "filename",
         "evaluation",
+        "has_screenshot",
     }
 )
 
@@ -607,11 +610,75 @@ class TestBrowserVerifierOffline(unittest.TestCase):
         done = done_events[0]
         self.assertEqual(set(done.keys()), EXPECTED_DONE_KEYS)
         self.assertNotIn("screenshot_bytes", done)
-        self.assertNotIn("has_screenshot", done)
+        self.assertIs(done["has_screenshot"], True)
+        stored_shots = fake_coll._doc.get("refinement_screenshots")
+        self.assertIsInstance(stored_shots, list)
+        self.assertEqual(len(stored_shots), 1)
+        self.assertEqual(stored_shots[0]["iteration"], 1)
+        self.assertEqual(stored_shots[0]["png_bytes"], fake_png)
+        self.assertIn("created_at", stored_shots[0])
         serialized_done = json.dumps(done)
         self.assertNotIn("PNG", serialized_done)
         self.assertNotIn("iVBOR", serialized_done)
         self.assertNotIn("screenshot_bytes", serialized_done)
+
+    def test_verify_in_browser_offloads_to_worker_thread_inside_asyncio_loop(self) -> None:
+        observed: dict[str, Any] = {}
+        fake_procs: list[_FakeProc] = []
+
+        def fake_popen(*_args: Any, **_kwargs: Any) -> _FakeProc:
+            proc = _FakeProc(pid=91000 + len(fake_procs))
+            fake_procs.append(proc)
+            return proc
+
+        fake_pw = mock.MagicMock()
+
+        def fake_start(*_args: Any, **_kwargs: Any) -> Any:
+            observed["worker_tid"] = threading.get_ident()
+            try:
+                asyncio.get_running_loop()
+                observed["has_loop"] = True
+            except RuntimeError:
+                observed["has_loop"] = False
+            raise RuntimeError("Executable doesn't exist at C:\\ms-playwright\\chromium\\chrome.exe")
+
+        fake_pw.chromium.launch.side_effect = fake_start
+        fake_sync_pw = mock.MagicMock()
+        fake_sync_pw.return_value.start.return_value = fake_pw
+
+        async def _run_inside_loop() -> dict[str, Any]:
+            observed["caller_tid"] = threading.get_ident()
+            with RefinementWorkspace(_make_zip(_minimal_project_files())) as ws:
+                return BrowserVerifier().verify_in_browser(ws, user_request="Check UI")
+
+        with (
+            mock.patch(
+                "agent.refinement.browser_verifier._import_sync_playwright",
+                return_value=fake_sync_pw,
+            ),
+            mock.patch(
+                "agent.refinement.browser_verifier.subprocess.Popen",
+                side_effect=fake_popen,
+            ),
+            mock.patch(
+                "agent.refinement.browser_verifier._parse_boot_ready_payload",
+                return_value={"port": 54321, "routes": []},
+            ),
+            mock.patch(
+                "agent.refinement.browser_verifier._reserve_free_port",
+                return_value=54322,
+            ),
+            mock.patch(
+                "agent.refinement.browser_verifier.urllib.request.build_opener",
+                return_value=_FakeOpener(),
+            ),
+            mock.patch("agent.refinement.browser_verifier._terminate_process_tree"),
+        ):
+            res = asyncio.run(_run_inside_loop())
+
+        self.assertTrue(res["browser_check_skipped"])
+        self.assertIs(observed.get("has_loop"), False)
+        self.assertNotEqual(observed.get("worker_tid"), observed.get("caller_tid"))
 
     def test_config_vision_model_defaults_to_gemini_model(self) -> None:
         self.assertIn("vision_model", CONFIG["gemini"])

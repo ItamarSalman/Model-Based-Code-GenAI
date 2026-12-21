@@ -4,6 +4,7 @@
     Includes:
         - refinementAPI : Blueprint for iterative refinement endpoints under /refine
         - get_history : Fetch refinement history and metadata without binary blobs
+        - get_screenshot : Serve stored PNG screenshot bytes for a refinement iteration
         - chat_refine : Stream a refinement turn over SSE and park the resulting zip
         - revert_refinement : Undo the last refinement iteration and cache the restored zip
         - reset_refinement : Reset the project back to the original generated version
@@ -22,6 +23,7 @@ from flask import Blueprint, Response, current_app, jsonify, request, send_file,
 
 from agent.memory import DBconnection
 from agent.refinement import RefinementService
+from config import CONFIG
 from messages import error_message, start_message, success_message
 from services.zip_cache import ZIP_CACHE
 
@@ -36,6 +38,7 @@ _ERROR_STATUS_MAP: dict[str, int] = {
     "not_configured": 503,
     "invalid_id": 400,
     "invalid_user_id": 400,
+    "invalid_iteration": 400,
     "invalid_zip": 400,
     "invalid_history_entry": 400,
     "cannot_revert": 400,
@@ -84,6 +87,24 @@ def _release_refinement(opl_id: str) -> None:
     key = opl_id.lower()
     with _ACTIVE_REFINEMENTS_LOCK:
         _ACTIVE_REFINEMENTS.discard(key)
+
+
+def _allowed_models() -> list[str]:
+    """Return deduplicated ordered list of configured Gemini model IDs."""
+    gemini_cfg = CONFIG["gemini"]
+    candidates: list[Any] = list(gemini_cfg.get("all_models") or [])
+    candidates.append(gemini_cfg.get("model"))
+    candidates.append(gemini_cfg.get("vision_model"))
+    allowed: list[str] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            allowed.append(cleaned)
+    return allowed
 
 
 def _error_response(res: dict[str, Any]) -> tuple[Response, int]:
@@ -143,8 +164,37 @@ def get_history(opl_id: str):
         error_message("refinementAPI", f"Failed to fetch history for {opl_id}: {res.get('message')}")
         return _error_response(res)
 
+    data = dict(res["data"])
+    data["available_models"] = _allowed_models()
+    data["default_model"] = CONFIG["gemini"]["model"]
+    data["default_vision_model"] = CONFIG["gemini"]["vision_model"]
+
     success_message("refinementAPI", f"Refinement history retrieved for {opl_id}")
-    return jsonify({"success": True, "data": res["data"]}), 200
+    return jsonify({"success": True, "data": data}), 200
+
+
+@refinementAPI.get("/<opl_id>/screenshot/<int:iteration>")
+def get_screenshot(opl_id: str, iteration: int):
+    """Serve the stored PNG screenshot for a refinement iteration."""
+    start_message("refinementAPI", f"Get screenshot for {opl_id} iteration {iteration}")
+
+    user_id = (request.args.get("user_id") or "").strip()
+    res = _get_db().get_refinement_screenshot(opl_id, user_id, iteration)
+    if res.get("status") != "success":
+        error_message(
+            "refinementAPI",
+            f"Failed to fetch screenshot for {opl_id} iter {iteration}: {res.get('message')}",
+        )
+        return _error_response(res)
+
+    success_message("refinementAPI", f"Serving screenshot for {opl_id} iteration {iteration}")
+    response = send_file(
+        BytesIO(res["data"]["png_bytes"]),
+        mimetype="image/png",
+        as_attachment=False,
+    )
+    response.headers["Cache-Control"] = "private, max-age=300"
+    return response
 
 
 @refinementAPI.post("/<opl_id>/chat")
@@ -185,6 +235,43 @@ def chat_refine(opl_id: str):
             ),
             400,
         )
+
+    raw_browser_check = body.get("run_browser_check")
+    if raw_browser_check is None:
+        run_browser_check = True
+    elif not isinstance(raw_browser_check, bool):
+        error_message("refinementAPI", "Refinement chat invalid run_browser_check")
+        return (
+            jsonify({"success": False, "message": "run_browser_check must be a boolean"}),
+            400,
+        )
+    else:
+        run_browser_check = raw_browser_check
+
+    allowed_models = _allowed_models()
+
+    def _parse_optional_model(field_name: str) -> tuple[str | None, str | None]:
+        raw_val = body.get(field_name)
+        if raw_val is None:
+            return None, None
+        if not isinstance(raw_val, str):
+            return None, f"{field_name} must be a string"
+        cleaned = raw_val.strip()
+        if not cleaned:
+            return None, None
+        if cleaned not in allowed_models:
+            return None, f"Invalid {field_name}"
+        return cleaned, None
+
+    selected_model, model_err = _parse_optional_model("model")
+    if model_err is not None:
+        error_message("refinementAPI", f"Refinement chat invalid model: {model_err}")
+        return jsonify({"success": False, "message": model_err}), 400
+
+    selected_vision_model, vision_model_err = _parse_optional_model("vision_model")
+    if vision_model_err is not None:
+        error_message("refinementAPI", f"Refinement chat invalid vision_model: {vision_model_err}")
+        return jsonify({"success": False, "message": vision_model_err}), 400
 
     db = _get_db()
     doc_res = db.get_opl_doc_for_refinement(opl_id, user_id)
@@ -236,7 +323,9 @@ def chat_refine(opl_id: str):
                 user_id,
                 message,
                 on_zip_saved=on_zip_saved,
-                run_browser_check=False,
+                run_browser_check=run_browser_check,
+                model=selected_model,
+                vision_model=selected_vision_model,
             ):
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
         except Exception as exc:

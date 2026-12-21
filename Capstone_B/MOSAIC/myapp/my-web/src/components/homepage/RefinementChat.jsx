@@ -1,10 +1,35 @@
 import { useEffect, useRef, useState } from "react";
 import {
     getRefinementHistory,
+    getRefinementScreenshotUrl,
     resetRefinementToOriginal,
     revertLastRefinement,
     streamRefineProject,
 } from "../../services/UserService";
+
+const STORAGE_KEY_CODE_MODEL = "mosaic_refine_code_model";
+const STORAGE_KEY_VISION_MODEL = "mosaic_refine_vision_model";
+
+const readStoredModel = (key) => {
+    try {
+        const value = window.localStorage.getItem(key);
+        return typeof value === "string" && value.trim() ? value.trim() : "";
+    } catch {
+        return "";
+    }
+};
+
+const writeStoredModel = (key, value) => {
+    try {
+        if (typeof value === "string" && value.trim()) {
+            window.localStorage.setItem(key, value.trim());
+        } else {
+            window.localStorage.removeItem(key);
+        }
+    } catch {
+        /* ignore storage errors */
+    }
+};
 
 const STEP_LABELS = {
     reading: "Reading",
@@ -67,6 +92,12 @@ const RefinementChat = ({
     const [liveProgress, setLiveProgress] = useState(null);
     const [errorMessage, setErrorMessage] = useState("");
     const [expandedErrorMap, setExpandedErrorMap] = useState({});
+    const [runBrowserCheck, setRunBrowserCheck] = useState(true);
+    const [availableModels, setAvailableModels] = useState([]);
+    const [selectedModel, setSelectedModel] = useState("");
+    const [selectedVisionModel, setSelectedVisionModel] = useState("");
+    const [expandedPreviewMap, setExpandedPreviewMap] = useState({});
+    const [previewErrorMap, setPreviewErrorMap] = useState({});
 
     const chatAbortRef = useRef(null);
     const actionAbortRef = useRef(null);
@@ -108,6 +139,20 @@ const RefinementChat = ({
 
                 if (result?.success && result.data) {
                     const data = result.data;
+                    const models = Array.isArray(data.available_models)
+                        ? data.available_models.filter(
+                              (m) => typeof m === "string" && m.trim()
+                          )
+                        : [];
+                    const defaultModel =
+                        typeof data.default_model === "string" ? data.default_model : "";
+                    const defaultVisionModel =
+                        typeof data.default_vision_model === "string"
+                            ? data.default_vision_model
+                            : "";
+                    const storedCode = readStoredModel(STORAGE_KEY_CODE_MODEL);
+                    const storedVision = readStoredModel(STORAGE_KEY_VISION_MODEL);
+
                     setHistory(Array.isArray(data.history) ? data.history : []);
                     setActiveIteration(Number(data.active_iteration ?? 0));
                     setRefinementIterations(Number(data.refinement_iterations ?? 0));
@@ -116,9 +161,22 @@ const RefinementChat = ({
                     setCurrentFilename(
                         toZipFilename(data.file_name) || toZipFilename(filenameRef.current)
                     );
+                    setAvailableModels(models);
+                    setSelectedModel(
+                        storedCode && models.includes(storedCode)
+                            ? storedCode
+                            : defaultModel || models[0] || ""
+                    );
+                    setSelectedVisionModel(
+                        storedVision && models.includes(storedVision)
+                            ? storedVision
+                            : defaultVisionModel || defaultModel || models[0] || ""
+                    );
                     setErrorMessage("");
                     setPendingAction(null);
                     setExpandedErrorMap({});
+                    setExpandedPreviewMap({});
+                    setPreviewErrorMap({});
                 } else if (!result?.canceled) {
                     setErrorMessage(result?.message || "Failed to load refinement history.");
                 }
@@ -283,6 +341,9 @@ const RefinementChat = ({
                 oplId: targetOplId,
                 userId,
                 message: trimmed,
+                runBrowserCheck,
+                model: selectedModel || undefined,
+                visionModel: runBrowserCheck ? selectedVisionModel || undefined : undefined,
                 signal: controller.signal,
                 onProgress: (payload) => {
                     if (
@@ -340,6 +401,7 @@ const RefinementChat = ({
                         verification: payload?.verification || {},
                         duration_seconds: payload?.duration_seconds,
                         tool_calls_count: payload?.tool_calls_count,
+                        has_screenshot: Boolean(payload?.has_screenshot),
                         reverted: false,
                     };
 
@@ -405,8 +467,27 @@ const RefinementChat = ({
         }
     };
 
+    const handleCodeModelChange = (event) => {
+        const value = event.target.value;
+        setSelectedModel(value);
+        writeStoredModel(STORAGE_KEY_CODE_MODEL, value);
+    };
+
+    const handleVisionModelChange = (event) => {
+        const value = event.target.value;
+        setSelectedVisionModel(value);
+        writeStoredModel(STORAGE_KEY_VISION_MODEL, value);
+    };
+
     const toggleVerificationErrors = (entryKey) => {
         setExpandedErrorMap((prev) => ({
+            ...prev,
+            [entryKey]: !prev[entryKey],
+        }));
+    };
+
+    const togglePreview = (entryKey) => {
+        setExpandedPreviewMap((prev) => ({
             ...prev,
             [entryKey]: !prev[entryKey],
         }));
@@ -457,57 +538,246 @@ const RefinementChat = ({
         const hasCheckFlags = VERIFICATION_CHECKS.some(
             ({ key }) => typeof verification[key] === "boolean"
         );
+        const hasPhase2Fields =
+            typeof verification.browser_check_skipped === "boolean" ||
+            typeof verification.browser_ok === "boolean";
         const errors = Array.isArray(verification.errors) ? verification.errors : [];
+        const consoleErrors = Array.isArray(verification.console_errors)
+            ? verification.console_errors
+            : [];
+        const networkErrors = Array.isArray(verification.network_errors)
+            ? verification.network_errors
+            : [];
+        const visualIssues = Array.isArray(verification.visual_issues)
+            ? verification.visual_issues
+            : [];
+        const visualSummary =
+            typeof verification.visual_summary === "string"
+                ? verification.visual_summary.trim()
+                : "";
 
-        if (!hasCheckFlags && errors.length === 0) return null;
+        const issueCount =
+            errors.length +
+            consoleErrors.length +
+            networkErrors.length +
+            visualIssues.length;
+        const hasDetails = issueCount > 0 || Boolean(visualSummary);
+
+        if (!hasCheckFlags && !hasPhase2Fields && !hasDetails) return null;
 
         const isExpanded = Boolean(expandedErrorMap[entryKey]);
+        const browserSkipped = verification.browser_check_skipped === true;
+        const browserPassed = Boolean(verification.browser_ok);
+        const visualPassed =
+            typeof verification.visual_ok === "boolean" ? verification.visual_ok : true;
+
+        const pillClass = (passed) =>
+            passed
+                ? "inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
+                : "inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700";
 
         return (
             <div className="mt-2.5 space-y-2">
-                {hasCheckFlags && (
+                {(hasCheckFlags || hasPhase2Fields) && (
                     <div className="flex flex-wrap items-center gap-1.5">
                         {VERIFICATION_CHECKS.map(({ key, label }) => {
+                            if (!hasCheckFlags) return null;
                             const passed = Boolean(verification[key]);
                             return (
-                                <span
-                                    key={key}
-                                    className={
-                                        passed
-                                            ? "inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
-                                            : "inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
-                                    }
-                                >
+                                <span key={key} className={pillClass(passed)}>
                                     <span>{passed ? "✓" : "✕"}</span>
                                     <span>{label}</span>
                                 </span>
                             );
                         })}
+
+                        {hasPhase2Fields &&
+                            (browserSkipped ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                    Visual: skipped
+                                </span>
+                            ) : (
+                                <>
+                                    <span className={pillClass(browserPassed)}>
+                                        <span>{browserPassed ? "✓" : "✕"}</span>
+                                        <span>Browser</span>
+                                    </span>
+                                    <span className={pillClass(visualPassed)}>
+                                        <span>{visualPassed ? "✓" : "✕"}</span>
+                                        <span>Visual</span>
+                                    </span>
+                                </>
+                            ))}
                     </div>
                 )}
 
-                {errors.length > 0 && (
+                {hasDetails && (
                     <div>
                         <button
                             type="button"
                             onClick={() => toggleVerificationErrors(entryKey)}
-                            className="text-[11px] font-medium text-rose-600 underline decoration-rose-300 underline-offset-2 transition hover:text-rose-700"
+                            className={
+                                issueCount > 0
+                                    ? "text-[11px] font-medium text-rose-600 underline decoration-rose-300 underline-offset-2 transition hover:text-rose-700"
+                                    : "text-[11px] font-medium text-violet-600 underline decoration-violet-300 underline-offset-2 transition hover:text-violet-700"
+                            }
                         >
-                            {isExpanded
-                                ? `Hide verification errors (${errors.length})`
-                                : `Show verification errors (${errors.length})`}
+                            {issueCount > 0
+                                ? isExpanded
+                                    ? `Hide verification details (${issueCount})`
+                                    : `Show verification details (${issueCount})`
+                                : isExpanded
+                                  ? "Hide visual details"
+                                  : "Show visual details"}
                         </button>
                         {isExpanded && (
-                            <ul className="mt-1.5 space-y-1 rounded-xl border border-rose-200 bg-rose-50/80 p-2.5 text-[11px] text-rose-700">
-                                {errors.map((errText, idx) => (
-                                    <li
-                                        key={`${entryKey}-err-${idx}`}
-                                        className="whitespace-pre-wrap break-words font-mono"
-                                    >
-                                        {String(errText)}
-                                    </li>
-                                ))}
-                            </ul>
+                            <div
+                                className={`mt-1.5 space-y-2 rounded-xl border p-2.5 text-[11px] ${
+                                    issueCount > 0
+                                        ? "border-rose-200 bg-rose-50/80 text-rose-800"
+                                        : "border-violet-100 bg-violet-50/60 text-slate-700"
+                                }`}
+                            >
+                                {visualSummary && (
+                                    <div>
+                                        <p className="font-semibold text-slate-700">
+                                            Visual Summary
+                                        </p>
+                                        <p className="mt-0.5 whitespace-pre-wrap break-words text-slate-600">
+                                            {visualSummary}
+                                        </p>
+                                    </div>
+                                )}
+
+                                {visualIssues.length > 0 && (
+                                    <div>
+                                        <p className="font-semibold text-rose-700">
+                                            Visual Issues
+                                        </p>
+                                        <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                                            {visualIssues.map((item, idx) => (
+                                                <li
+                                                    key={`${entryKey}-visual-${idx}`}
+                                                    className="whitespace-pre-wrap break-words"
+                                                >
+                                                    {String(item)}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+
+                                {consoleErrors.length > 0 && (
+                                    <div>
+                                        <p className="font-semibold text-rose-700">
+                                            Console Errors
+                                        </p>
+                                        <ul className="mt-0.5 space-y-0.5">
+                                            {consoleErrors.map((errText, idx) => (
+                                                <li
+                                                    key={`${entryKey}-console-${idx}`}
+                                                    className="whitespace-pre-wrap break-words font-mono"
+                                                >
+                                                    {String(errText)}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+
+                                {networkErrors.length > 0 && (
+                                    <div>
+                                        <p className="font-semibold text-rose-700">
+                                            Network Errors
+                                        </p>
+                                        <ul className="mt-0.5 space-y-0.5">
+                                            {networkErrors.map((errText, idx) => (
+                                                <li
+                                                    key={`${entryKey}-network-${idx}`}
+                                                    className="whitespace-pre-wrap break-words font-mono"
+                                                >
+                                                    {String(errText)}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+
+                                {errors.length > 0 && (
+                                    <div>
+                                        <p className="font-semibold text-rose-700">
+                                            Verification Errors
+                                        </p>
+                                        <ul className="mt-0.5 space-y-0.5">
+                                            {errors.map((errText, idx) => (
+                                                <li
+                                                    key={`${entryKey}-err-${idx}`}
+                                                    className="whitespace-pre-wrap break-words font-mono"
+                                                >
+                                                    {String(errText)}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </div>
+                )}
+            </div>
+        );
+    };
+
+    const renderScreenshotPreview = (entry, entryKey) => {
+        if (entry?.has_screenshot !== true || !oplId || !userId || !(Number(entry.iteration) > 0)) {
+            return null;
+        }
+
+        const isExpanded = Boolean(expandedPreviewMap[entryKey]);
+        const hasError = Boolean(previewErrorMap[entryKey]);
+        const url = isExpanded
+            ? getRefinementScreenshotUrl(oplId, entry.iteration, userId)
+            : "";
+
+        return (
+            <div className="mt-2.5">
+                <button
+                    type="button"
+                    onClick={() => togglePreview(entryKey)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-violet-200 bg-violet-50/70 px-2.5 py-1 text-[11px] font-medium text-violet-700 transition hover:bg-violet-100/80"
+                >
+                    <span>{isExpanded ? "Hide Preview" : "Show Preview"}</span>
+                </button>
+
+                {isExpanded && (
+                    <div className="mt-2">
+                        {hasError ? (
+                            <p className="text-[11px] text-slate-500">
+                                Preview image unavailable.
+                            </p>
+                        ) : (
+                            <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="group inline-flex flex-col items-start gap-1"
+                            >
+                                <img
+                                    src={url}
+                                    alt={`Rendered preview for v${entry.iteration}`}
+                                    loading="lazy"
+                                    className="max-h-60 w-auto rounded-lg border border-violet-100 bg-white object-contain shadow-xs transition group-hover:border-violet-300"
+                                    onError={() =>
+                                        setPreviewErrorMap((prev) => ({
+                                            ...prev,
+                                            [entryKey]: true,
+                                        }))
+                                    }
+                                />
+                                <span className="text-[11px] font-medium text-violet-600 group-hover:underline">
+                                    Open full size ↗
+                                </span>
+                            </a>
                         )}
                     </div>
                 )}
@@ -582,6 +852,97 @@ const RefinementChat = ({
                 >
                     Reset to Original
                 </button>
+
+                <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                    <div
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-violet-100 bg-violet-50/50 px-2.5 py-1"
+                        title="Run Layer 2 Playwright headless browser & Gemini Vision check after edits (toggle off for faster ~3s Layer-1-only tweaks)"
+                    >
+                        <span className="text-[11px] font-semibold text-slate-700">
+                            Visual Check
+                        </span>
+                        <button
+                            type="button"
+                            role="switch"
+                            aria-checked={runBrowserCheck}
+                            aria-label="Visual Check"
+                            disabled={isBusy}
+                            onClick={() => setRunBrowserCheck((prev) => !prev)}
+                            title="Run Layer 2 Playwright headless browser & Gemini Vision check after edits (toggle off for faster ~3s Layer-1-only tweaks)"
+                            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-violet-300 disabled:cursor-not-allowed disabled:opacity-50 ${
+                                runBrowserCheck ? "bg-violet-500" : "bg-slate-300"
+                            }`}
+                        >
+                            <span
+                                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
+                                    runBrowserCheck ? "translate-x-5" : "translate-x-0.5"
+                                }`}
+                            />
+                        </button>
+                    </div>
+
+                    <label
+                        className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"
+                        title="Gemini model used for code refinement"
+                    >
+                        <span>Code</span>
+                        <select
+                            aria-label="Code model"
+                            title="Gemini model used for code refinement"
+                            value={selectedModel}
+                            onChange={handleCodeModelChange}
+                            disabled={isBusy || availableModels.length === 0}
+                            className="max-w-[165px] rounded-xl border border-violet-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-50"
+                        >
+                            {availableModels.length === 0 ? (
+                                <option value="">Default</option>
+                            ) : (
+                                availableModels.map((modelName) => (
+                                    <option key={modelName} value={modelName}>
+                                        {modelName}
+                                    </option>
+                                ))
+                            )}
+                        </select>
+                    </label>
+
+                    <label
+                        className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"
+                        title={
+                            runBrowserCheck
+                                ? "Gemini model used for visual screenshot review"
+                                : "Enable Visual Check to select a vision model"
+                        }
+                    >
+                        <span className={!runBrowserCheck ? "opacity-50" : ""}>
+                            Vision
+                        </span>
+                        <select
+                            aria-label="Vision model"
+                            title={
+                                runBrowserCheck
+                                    ? "Gemini model used for visual screenshot review"
+                                    : "Enable Visual Check to select a vision model"
+                            }
+                            value={selectedVisionModel}
+                            onChange={handleVisionModelChange}
+                            disabled={
+                                isBusy || !runBrowserCheck || availableModels.length === 0
+                            }
+                            className="max-w-[165px] rounded-xl border border-violet-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-50"
+                        >
+                            {availableModels.length === 0 ? (
+                                <option value="">Default</option>
+                            ) : (
+                                availableModels.map((modelName) => (
+                                    <option key={modelName} value={modelName}>
+                                        {modelName}
+                                    </option>
+                                ))
+                            )}
+                        </select>
+                    </label>
+                </div>
             </div>
 
             {/* Inline confirmation bar */}
@@ -743,6 +1104,7 @@ const RefinementChat = ({
 
                                     {renderDiffSummary(entry.diff_summary)}
                                     {renderVerificationBadges(entry.verification, entryKey)}
+                                    {renderScreenshotPreview(entry, entryKey)}
 
                                     <p className="mt-2 text-[11px] text-slate-400">
                                         {metaParts.join(" · ")}

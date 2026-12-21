@@ -35,6 +35,7 @@ from api.refinement_api import (  # noqa: E402
     _ACTIVE_REFINEMENTS_LOCK,
     refinementAPI,
 )
+from config import CONFIG  # noqa: E402
 from services import project_launcher, zip_cache  # noqa: E402
 from services.zip_cache import ZIP_CACHE  # noqa: E402
 
@@ -57,6 +58,9 @@ EXPECTED_HISTORY_DATA_KEYS = frozenset(
         "can_revert",
         "evaluation",
         "history",
+        "available_models",
+        "default_model",
+        "default_vision_model",
     }
 )
 
@@ -367,6 +371,8 @@ class FakeRefinementService:
         *,
         on_zip_saved: Any = None,
         run_browser_check: bool = False,
+        model: str | None = None,
+        vision_model: str | None = None,
     ):
         self.calls.append(
             {
@@ -374,6 +380,8 @@ class FakeRefinementService:
                 "user_id": user_id,
                 "message": message,
                 "run_browser_check": run_browser_check,
+                "model": model,
+                "vision_model": vision_model,
             }
         )
         yield {"type": "progress", "step": "planning", "message": "Analyzing project"}
@@ -419,6 +427,7 @@ class FakeRefinementService:
             "download_id": download_id,
             "filename": filename,
             "evaluation": data["evaluation"],
+            "has_screenshot": bool(data.get("has_screenshot", False)),
         }
 
 
@@ -696,6 +705,14 @@ class TestGetHistory(_RefinementAPITestCase):
         self.assertTrue(data["can_revert"])
         self.assertEqual(data["evaluation"], self.eval_2)
         self.assertEqual(len(data["history"]), 2)
+        self.assertIs(data["history"][0]["has_screenshot"], False)
+        self.assertIs(data["history"][1]["has_screenshot"], False)
+        self.assertEqual(data["default_model"], CONFIG["gemini"]["model"])
+        self.assertEqual(data["default_vision_model"], CONFIG["gemini"]["vision_model"])
+        self.assertIn(CONFIG["gemini"]["model"], data["available_models"])
+        self.assertIn(CONFIG["gemini"]["vision_model"], data["available_models"])
+        for configured_model in CONFIG["gemini"].get("all_models") or []:
+            self.assertIn(configured_model, data["available_models"])
 
         op, proj = self.coll.recorded_projections[-1]
         self.assertEqual(op, "find_one")
@@ -860,7 +877,7 @@ class TestChatRefine(_RefinementAPITestCase):
         self.assertEqual(cached["zip_bytes"], self.zip_1)
         self.assertEqual(cached["version_suffix"], "v1")
 
-        self.assertFalse(services[0].calls[0]["run_browser_check"])
+        self.assertTrue(services[0].calls[0]["run_browser_check"])
         self.assertEqual(services[0].calls[0]["message"], hebrew_prompt)
 
         raw_doc = self.coll.raw_doc(hebrew_id)
@@ -950,6 +967,181 @@ class TestChatRefine(_RefinementAPITestCase):
         )
         self.assertEqual(after_resp.status_code, 200)
         self.assertEqual(_parse_sse_frames(after_resp.get_data(as_text=True))[-1]["type"], "done")
+
+    def test_chat_run_browser_check_and_model_override_forwarding_and_validation(self) -> None:
+        services: list[FakeRefinementService] = []
+
+        def factory(db: Any) -> FakeRefinementService:
+            svc = FakeRefinementService(db, new_zip_bytes=self.zip_1)
+            services.append(svc)
+            return svc
+
+        client = _build_test_app(self.coll, refinement_service_factory=factory).test_client()
+        allowed = refinement_api._allowed_models()
+        chosen_model = allowed[0]
+        chosen_vision = allowed[-1]
+
+        # Valid overrides + explicit run_browser_check=False.
+        r_false = client.post(
+            f"/refine/{self.opl_id}/chat",
+            json={
+                "user_id": self.user_id,
+                "message": "Turn A",
+                "run_browser_check": False,
+                "model": f"  {chosen_model}  ",
+                "vision_model": f" {chosen_vision} ",
+            },
+        )
+        self.assertEqual(r_false.status_code, 200)
+        _parse_sse_frames(r_false.get_data(as_text=True))
+        call_a = services[-1].calls[0]
+        self.assertIs(call_a["run_browser_check"], False)
+        self.assertEqual(call_a["model"], chosen_model)
+        self.assertEqual(call_a["vision_model"], chosen_vision)
+
+        # Explicit run_browser_check=True + empty/whitespace models -> None.
+        r_true = client.post(
+            f"/refine/{self.opl_id}/chat",
+            json={
+                "user_id": self.user_id,
+                "message": "Turn B",
+                "run_browser_check": True,
+                "model": "   ",
+                "vision_model": "",
+            },
+        )
+        self.assertEqual(r_true.status_code, 200)
+        _parse_sse_frames(r_true.get_data(as_text=True))
+        call_b = services[-1].calls[0]
+        self.assertIs(call_b["run_browser_check"], True)
+        self.assertIsNone(call_b["model"])
+        self.assertIsNone(call_b["vision_model"])
+
+        # Explicit null run_browser_check defaults to True; null models -> None.
+        r_null = client.post(
+            f"/refine/{self.opl_id}/chat",
+            json={
+                "user_id": self.user_id,
+                "message": "Turn C",
+                "run_browser_check": None,
+                "model": None,
+                "vision_model": None,
+            },
+        )
+        self.assertEqual(r_null.status_code, 200)
+        _parse_sse_frames(r_null.get_data(as_text=True))
+        call_c = services[-1].calls[0]
+        self.assertIs(call_c["run_browser_check"], True)
+        self.assertIsNone(call_c["model"])
+        self.assertIsNone(call_c["vision_model"])
+
+        # Validation errors -> 400.
+        bad_payloads = [
+            {"user_id": self.user_id, "message": "x", "run_browser_check": "true"},
+            {"user_id": self.user_id, "message": "x", "run_browser_check": 1},
+            {"user_id": self.user_id, "message": "x", "run_browser_check": []},
+            {"user_id": self.user_id, "message": "x", "model": "unlisted-model-xyz"},
+            {"user_id": self.user_id, "message": "x", "model": 123},
+            {"user_id": self.user_id, "message": "x", "vision_model": "unlisted-vision-xyz"},
+            {"user_id": self.user_id, "message": "x", "vision_model": ["bad"]},
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload):
+                resp = client.post(f"/refine/{self.opl_id}/chat", json=payload)
+                self.assertEqual(resp.status_code, 400)
+                self.assertFalse(resp.get_json()["success"])
+
+
+class TestGetScreenshot(_RefinementAPITestCase):
+    """GET /refine/<opl_id>/screenshot/<int:iteration>."""
+
+    def test_get_screenshot_200_headers_and_errors(self) -> None:
+        png_bytes = b"\x89PNG\r\n\x1a\nmock-screenshot-body"
+        oid = str(ObjectId())
+        now = datetime(2026, 12, 21, 9, 30, tzinfo=timezone.utc)
+        entry = _make_history_entry(1, "Capture UI")
+        entry["has_screenshot"] = True
+        self.coll.insert_one(
+            {
+                "_id": ObjectId(oid),
+                "user_id": self.user_id,
+                "file_name": "ui_app.opl",
+                "opl_data": self.opl_data,
+                "generated_code": self.zip_1,
+                "original_generated_code": self.zip_0,
+                "refinement_iterations": 1,
+                "active_iteration": 1,
+                "refinement_history": [entry],
+                "refinement_screenshots": [
+                    {"iteration": 1, "png_bytes": png_bytes, "created_at": now}
+                ],
+                "created_at": now,
+                **self.eval_1,
+            }
+        )
+
+        client = _build_test_app(self.coll).test_client()
+
+        # Owner receives exact PNG bytes with private cache header.
+        ok = client.get(f"/refine/{oid}/screenshot/1", query_string={"user_id": self.user_id})
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.mimetype, "image/png")
+        self.assertEqual(ok.headers.get("Cache-Control"), "private, max-age=300")
+        self.assertEqual(ok.data, png_bytes)
+
+        # History reports has_screenshot=True without leaking binary bytes.
+        hist = client.get(f"/refine/{oid}/history", query_string={"user_id": self.user_id})
+        self.assertEqual(hist.status_code, 200)
+        hist_data = hist.get_json()["data"]
+        self.assertIs(hist_data["history"][0]["has_screenshot"], True)
+        self.assertNotIn("refinement_screenshots", hist_data)
+        self.assertFalse(_contains_bytes(hist_data))
+
+        # 404 cases: wrong user, missing project, missing iteration.
+        self.assertEqual(
+            client.get(
+                f"/refine/{oid}/screenshot/1", query_string={"user_id": self.other_user_id}
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(
+                f"/refine/{ObjectId()}/screenshot/1", query_string={"user_id": self.user_id}
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(
+                f"/refine/{oid}/screenshot/2", query_string={"user_id": self.user_id}
+            ).status_code,
+            404,
+        )
+
+        # 400 cases: invalid opl_id, missing/blank user_id, iteration 0.
+        self.assertEqual(
+            client.get(
+                "/refine/not-an-oid/screenshot/1", query_string={"user_id": self.user_id}
+            ).status_code,
+            400,
+        )
+        self.assertEqual(client.get(f"/refine/{oid}/screenshot/1").status_code, 400)
+        self.assertEqual(
+            client.get(f"/refine/{oid}/screenshot/1", query_string={"user_id": "  "}).status_code,
+            400,
+        )
+        self.assertEqual(
+            client.get(f"/refine/{oid}/screenshot/0", query_string={"user_id": self.user_id}).status_code,
+            400,
+        )
+
+        # 503 when DB is unconfigured.
+        self.assertEqual(
+            _build_test_app(None)
+            .test_client()
+            .get(f"/refine/{oid}/screenshot/1", query_string={"user_id": self.user_id})
+            .status_code,
+            503,
+        )
 
 
 class TestRevertRefinement(_RefinementAPITestCase):
@@ -1250,6 +1442,38 @@ class TestFilesAPI(_RefinementAPITestCase):
         self.assertEqual(by_id[self.opl_id]["revert_count"], 0)
         self.assertTrue(by_id[self.opl_id]["has_generated_code"])
 
+    def test_myprojects_never_returns_dict_refinement_screenshots(self) -> None:
+        shot_id = str(ObjectId())
+        now = datetime(2026, 12, 21, 11, 0, tzinfo=timezone.utc)
+        png_bytes = b"\x89PNG\r\n\x1a\nsecret-screenshot-payload"
+        self.coll.insert_one(
+            {
+                "_id": ObjectId(shot_id),
+                "user_id": self.user_id,
+                "file_name": "with_shots.opl",
+                "opl_data": self.opl_data,
+                "generated_code": self.zip_1,
+                "refinement_iterations": 1,
+                "active_iteration": 1,
+                "revert_count": 0,
+                "refinement_screenshots": [
+                    {"iteration": 1, "png_bytes": png_bytes, "created_at": now}
+                ],
+                "created_at": now,
+                **self.eval_1,
+            }
+        )
+        client = _build_test_app(self.coll).test_client()
+        resp = client.get(f"/file/myprojects/{self.user_id}")
+        self.assertEqual(resp.status_code, 200)
+        raw_text = resp.get_data(as_text=True)
+        self.assertNotIn("refinement_screenshots", raw_text)
+        self.assertNotIn("secret-screenshot-payload", raw_text)
+        body = resp.get_json()
+        self.assertFalse(_contains_bytes(body))
+        for row in body["data"]:
+            self.assertNotIn("refinement_screenshots", row)
+
     def test_download_and_launch_minimal_projections_and_suffix(self) -> None:
         v2_id = self._seed_refined_v2()
         client = _build_test_app(self.coll).test_client()
@@ -1445,6 +1669,7 @@ class TestAppRegistration(unittest.TestCase):
         }
         expected_rules = {
             ("/refine/<opl_id>/history", "GET"),
+            ("/refine/<opl_id>/screenshot/<int:iteration>", "GET"),
             ("/refine/<opl_id>/chat", "POST"),
             ("/refine/<opl_id>/revert", "POST"),
             ("/refine/<opl_id>/reset", "POST"),
