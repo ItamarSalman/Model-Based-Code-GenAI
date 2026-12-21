@@ -2,12 +2,70 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 from collections.abc import Callable
 from typing import Any
 
 from .verifier import ProjectVerifier
 from .workspace import RefinementWorkspace, WorkspaceError
+
+
+def _invoke_verifier(
+    verifier: Any,
+    workspace: RefinementWorkspace,
+    *,
+    run_build: bool,
+    run_backend_boot: bool,
+    run_browser_check: bool,
+    user_request: str = "",
+    vision_model: str | None = None,
+    transient_out: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Call ``verifier.verify_project`` passing only the keyword args it accepts."""
+    kwargs: dict[str, Any] = {
+        "run_build": run_build,
+        "run_backend_boot": run_backend_boot,
+        "run_browser_check": run_browser_check,
+    }
+    optional_kwargs: dict[str, Any] = {
+        "user_request": user_request,
+        "vision_model": vision_model,
+        "transient_out": transient_out,
+    }
+    params = inspect.signature(verifier.verify_project).parameters
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    for key, value in optional_kwargs.items():
+        if accepts_var_kw or key in params:
+            kwargs[key] = value
+    return verifier.verify_project(workspace, **kwargs)
+
+
+def _sanitize_for_adk(value: Any) -> Any:
+    """Recursively strip ``screenshot_bytes`` keys and raw bytes values for ADK safety."""
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_for_adk(item)
+            for key, item in value.items()
+            if key != "screenshot_bytes" and not isinstance(item, (bytes, bytearray, memoryview))
+        }
+    if isinstance(value, list):
+        return [
+            _sanitize_for_adk(item)
+            for item in value
+            if not isinstance(item, (bytes, bytearray, memoryview))
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _sanitize_for_adk(item)
+            for item in value
+            if not isinstance(item, (bytes, bytearray, memoryview))
+        )
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    return value
 
 
 class RefinementTools:
@@ -24,6 +82,8 @@ class RefinementTools:
         run_backend_boot: bool = True,
         run_browser_check: bool = False,
         cancel_event: threading.Event | None = None,
+        user_request: str = "",
+        vision_model: str | None = None,
     ) -> None:
         self.workspace = workspace
         self.verifier = verifier
@@ -33,8 +93,11 @@ class RefinementTools:
         self.run_backend_boot = run_backend_boot
         self.run_browser_check = run_browser_check
         self.cancel_event = cancel_event
+        self.user_request = user_request
+        self.vision_model = vision_model
         self.tool_calls_count: int = 0
         self.last_verification: dict[str, Any] | None = None
+        self.last_screenshot_bytes: bytes | None = None
         self.dirty_since_last_verify: bool = False
         self.files_mutated: bool = False
 
@@ -194,32 +257,59 @@ class RefinementTools:
         return {"status": "success", **result}
 
     def verify_project(self) -> dict[str, Any]:
-        """Run Layer 1 verification checks (syntax, Vite build, Flask boot, route alignment).
+        """Run Layer 1 verification checks and optional Layer 2 browser/visual verification.
 
         Returns:
             A dict containing ``status`` alongside verifier keys (``passed``,
             ``syntax_ok``, ``vite_build_ok``, ``backend_boot_ok``,
-            ``route_alignment_ok``, ``summary``, ``errors``, and ``details``).
+            ``route_alignment_ok``, ``browser_ok``, ``visual_ok``,
+            ``browser_check_skipped``, ``console_errors``, ``network_errors``,
+            ``visual_summary``, ``visual_issues``, ``summary``, ``errors``, and
+            ``details``).
         """
+        message = (
+            "Running Playwright browser & visual check..."
+            if self.run_browser_check
+            else "Running Layer 1 verification"
+        )
         err = self._begin_tool_call(
             "verify_project",
             "verifying",
-            "Running Layer 1 verification",
+            message,
         )
         if err is not None:
             return err
+        transient_out: dict[str, Any] = {}
         try:
-            result = self.verifier.verify_project(
+            result = _invoke_verifier(
+                self.verifier,
                 self.workspace,
                 run_build=self.run_build,
                 run_backend_boot=self.run_backend_boot,
                 run_browser_check=self.run_browser_check,
+                user_request=self.user_request,
+                vision_model=self.vision_model,
+                transient_out=transient_out,
             )
         except (WorkspaceError, Exception) as exc:
             return {"status": "error", "message": str(exc)}
-        self.last_verification = result
+
+        raw_screenshot = transient_out.get("screenshot_bytes")
+        if not isinstance(raw_screenshot, (bytes, bytearray, memoryview)) or len(raw_screenshot) == 0:
+            candidate = result.get("screenshot_bytes") if isinstance(result, dict) else None
+            if isinstance(candidate, (bytes, bytearray, memoryview)) and len(candidate) > 0:
+                raw_screenshot = candidate
+            else:
+                raw_screenshot = getattr(self.verifier, "last_screenshot_bytes", None)
+        if isinstance(raw_screenshot, (bytes, bytearray, memoryview)) and len(raw_screenshot) > 0:
+            self.last_screenshot_bytes = bytes(raw_screenshot)
+        else:
+            self.last_screenshot_bytes = None
+
+        clean_result = _sanitize_for_adk(result)
+        self.last_verification = clean_result
         self.dirty_since_last_verify = False
-        return {**result, "status": "success"}
+        return {**clean_result, "status": "success"}
 
     def adk_tools(self) -> list[Callable[..., Any]]:
         """Return the ordered list of bound ADK tool callables."""
