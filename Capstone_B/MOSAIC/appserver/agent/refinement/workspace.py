@@ -45,6 +45,25 @@ EXCLUDED_FILES: frozenset[str] = frozenset({".DS_Store", "Thumbs.db"})
 
 EXCLUDED_EXTENSIONS: frozenset[str] = frozenset({".pyc", ".pyo"})
 
+_PROTECTED_FILES_LOWER: frozenset[str] = frozenset(p.lower() for p in PROTECTED_FILES)
+_EXCLUDED_DIRS_LOWER: frozenset[str] = frozenset(d.lower() for d in EXCLUDED_DIRS)
+_EXCLUDED_FILES_LOWER: frozenset[str] = frozenset(f.lower() for f in EXCLUDED_FILES)
+
+
+def _is_protected_file(norm_path: str) -> bool:
+    """Return True if *norm_path* matches a protected core file (case-insensitive on Windows)."""
+    return norm_path.lower() in _PROTECTED_FILES_LOWER if os.name == "nt" else norm_path in PROTECTED_FILES
+
+
+def _is_excluded_dir(name: str) -> bool:
+    """Return True if *name* matches an excluded directory (case-insensitive on Windows)."""
+    return name.lower() in _EXCLUDED_DIRS_LOWER if os.name == "nt" else name in EXCLUDED_DIRS
+
+
+def _is_excluded_file(name: str) -> bool:
+    """Return True if *name* matches an excluded noise file (case-insensitive on Windows)."""
+    return name.lower() in _EXCLUDED_FILES_LOWER if os.name == "nt" else name in EXCLUDED_FILES
+
 MAX_ZIP_ENTRIES: int = 500
 MAX_ZIP_UNCOMPRESSED_BYTES: int = 50 * 1024 * 1024  # 50 MB
 
@@ -376,7 +395,7 @@ class RefinementWorkspace:
         norm_path = "/".join(parts)
         if not allow_excluded_dir:
             for seg in parts:
-                if seg in EXCLUDED_DIRS:
+                if _is_excluded_dir(seg):
                     raise WorkspaceError(f"Access to excluded directory is not allowed: {norm_path!r}")
 
         candidate = self.root / norm_path
@@ -399,10 +418,10 @@ class RefinementWorkspace:
             dirnames[:] = [
                 d
                 for d in dirnames
-                if d not in EXCLUDED_DIRS and not _is_link_or_junction(current_dir / d)
+                if not _is_excluded_dir(d) and not _is_link_or_junction(current_dir / d)
             ]
             for filename in filenames:
-                if filename in EXCLUDED_FILES:
+                if _is_excluded_file(filename):
                     continue
                 if Path(filename).suffix.lower() in EXCLUDED_EXTENSIONS:
                     continue
@@ -522,7 +541,7 @@ class RefinementWorkspace:
     def write_file(self, rel_path: str, content: str) -> dict:
         """Write UTF-8 text to *rel_path*, creating parent directories as needed."""
         norm_path, target = self._resolve_path(rel_path)
-        if target.name in EXCLUDED_FILES:
+        if _is_excluded_file(target.name):
             raise WorkspaceError(f"Writing excluded file is not allowed: {norm_path}")
         if target.suffix.lower() in EXCLUDED_EXTENSIONS:
             raise WorkspaceError(f"Writing excluded file type is not allowed: {norm_path}")
@@ -544,7 +563,7 @@ class RefinementWorkspace:
     def delete_file(self, rel_path: str) -> dict:
         """Delete a non-protected file from the workspace."""
         norm_path, target = self._resolve_path(rel_path)
-        if norm_path in PROTECTED_FILES:
+        if _is_protected_file(norm_path):
             raise WorkspaceError(f"Cannot delete protected core file: {norm_path}")
         if not target.exists() or not target.is_file():
             raise WorkspaceError(f"File not found: {norm_path}")
@@ -615,10 +634,10 @@ class RefinementWorkspace:
             dirnames[:] = [
                 d
                 for d in dirnames
-                if d not in EXCLUDED_DIRS and not _is_link_or_junction(current_dir / d)
+                if not _is_excluded_dir(d) and not _is_link_or_junction(current_dir / d)
             ]
             for filename in filenames:
-                if filename in EXCLUDED_FILES:
+                if _is_excluded_file(filename):
                     continue
                 if Path(filename).suffix.lower() in EXCLUDED_EXTENSIONS:
                     continue

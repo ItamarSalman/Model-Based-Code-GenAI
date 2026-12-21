@@ -462,8 +462,62 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         except subprocess.TimeoutExpired:
             pass
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, OSError):
+            pass
+
+
+def _run_with_tree_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    timeout: int,
+    env: dict[str, str],
+) -> tuple[int, str, bool]:
+    """Run *cmd* in its own process group and kill the full tree on timeout.
+
+    Returns ``(returncode, output_tail, timed_out)``.
+    """
+    tmp_log = tempfile.NamedTemporaryFile(mode="wb", delete=False, suffix=".log")
+    log_path = Path(tmp_log.name)
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": tmp_log,
+        "stderr": subprocess.STDOUT,
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc: subprocess.Popen[bytes] | None = None
+    timed_out = False
+    try:
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        finally:
+            tmp_log.close()
+
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_tree(proc)
+            try:
+                proc.wait(timeout=10)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            rc = -1
+
+        tail = _read_text_safe(log_path)[-_LOG_TAIL_LIMIT:]
+        return (rc, tail, timed_out)
+    finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_process_tree(proc)
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
             pass
 
 
@@ -683,32 +737,28 @@ class ProjectVerifier:
                 shutil.copy2(lock_path, cache_entry / "package-lock.json")
 
             try:
-                install_proc = subprocess.run(
+                install_rc, install_tail, install_timed_out = _run_with_tree_timeout(
                     [npm_cmd, "install", "--no-audit", "--no-fund"],
-                    cwd=str(cache_entry),
+                    cwd=cache_entry,
                     timeout=self.install_timeout,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     env=env,
                 )
-            except subprocess.TimeoutExpired as exc:
-                details["build_output_tail"] = _coerce_output_tail(exc.stdout)
-                errors.append(f"Frontend npm install timed out after {self.install_timeout}s.")
-                shutil.rmtree(cache_entry, ignore_errors=True)
-                return False
             except OSError as exc:
                 details["build_output_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
                 errors.append(f"Frontend npm install failed to execute: {exc}")
                 shutil.rmtree(cache_entry, ignore_errors=True)
                 return False
 
-            if install_proc.returncode != 0 or not cached_nm.is_dir():
-                details["build_output_tail"] = _coerce_output_tail(install_proc.stdout)
+            if install_timed_out:
+                details["build_output_tail"] = install_tail
+                errors.append(f"Frontend npm install timed out after {self.install_timeout}s.")
+                shutil.rmtree(cache_entry, ignore_errors=True)
+                return False
+
+            if install_rc != 0 or not cached_nm.is_dir():
+                details["build_output_tail"] = install_tail
                 errors.append(
-                    f"Frontend npm install failed with exit code {install_proc.returncode}."
+                    f"Frontend npm install failed with exit code {install_rc}."
                 )
                 shutil.rmtree(cache_entry, ignore_errors=True)
                 return False
@@ -731,30 +781,24 @@ class ProjectVerifier:
             workspace.register_external_link(nm_link)
 
             try:
-                build_proc = subprocess.run(
+                build_rc, build_tail, build_timed_out = _run_with_tree_timeout(
                     [npx_cmd, "vite", "build"],
-                    cwd=str(frontend_dir),
+                    cwd=frontend_dir,
                     timeout=self.build_timeout,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
                     env=env,
                 )
-            except subprocess.TimeoutExpired as exc:
-                details["build_output_tail"] = _coerce_output_tail(exc.stdout)
-                errors.append(f"Frontend Vite build timed out after {self.build_timeout}s.")
-                return False
             except OSError as exc:
                 details["build_output_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
                 errors.append(f"Frontend Vite build failed to execute: {exc}")
                 return False
 
-            details["build_output_tail"] = _coerce_output_tail(build_proc.stdout)
-            if build_proc.returncode != 0:
+            details["build_output_tail"] = build_tail
+            if build_timed_out:
+                errors.append(f"Frontend Vite build timed out after {self.build_timeout}s.")
+                return False
+            if build_rc != 0:
                 errors.append(
-                    f"Frontend Vite build failed with exit code {build_proc.returncode}."
+                    f"Frontend Vite build failed with exit code {build_rc}."
                 )
                 return False
             return True
@@ -767,9 +811,12 @@ class ProjectVerifier:
                 if _is_link_or_junction(nm_link):
                     try:
                         _unlink_reparse_point(nm_link)
-                    except (FileNotFoundError, WorkspaceError):
+                    except (OSError, WorkspaceError):
                         pass
-            workspace.unlink_external_links()
+            try:
+                workspace.unlink_external_links()
+            except (OSError, WorkspaceError):
+                pass
 
             dist_dir = frontend_dir / "dist"
             if dist_dir.exists() and dist_dir.is_dir() and not _is_link_or_junction(dist_dir):
@@ -942,17 +989,19 @@ class ProjectVerifier:
 
             probe_failed = False
             probed_routes: list[dict[str, Any]] = details["probed_routes"]
+            loopback_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             for route in probe_targets:
                 url = f"http://127.0.0.1:{port}{route}"
                 status: int | None = None
                 err_msg: str | None = None
                 try:
-                    with urllib.request.urlopen(url, timeout=5) as resp:
+                    with loopback_opener.open(url, timeout=5) as resp:
                         status = int(resp.status)
                 except urllib.error.HTTPError as exc:
-                    status = int(exc.code)
-                    if status >= 500:
-                        err_msg = f"HTTP {status}"
+                    with exc:
+                        status = int(exc.code)
+                        if status >= 500:
+                            err_msg = f"HTTP {status}"
                 except (urllib.error.URLError, TimeoutError, OSError) as exc:
                     err_msg = str(exc)
 
