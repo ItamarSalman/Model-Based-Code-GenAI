@@ -67,27 +67,10 @@ export const getOplEvaluation = async (oplId) => {
     return response.data;
 };
 
-export const streamGenerateProject = async (
-    oplId,
-    userId,
-    filename,
-    { onProgress, onDone, onError, signal } = {}
+export const consumeSseStream = async (
+    response,
+    { onProgress, onDone, onError } = {}
 ) => {
-    const params = new URLSearchParams({
-        opl_id: oplId,
-        user_id: userId,
-        filename: filename || "generated_project.zip",
-    });
-
-    const response = await fetch(`${API_URL}/agent/generate?${params}`, {
-        headers: { Accept: "text/event-stream" },
-        signal,
-    });
-
-    if (!response.ok || !response.body) {
-        throw new Error(`Generation stream failed (${response.status})`);
-    }
-
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -145,6 +128,7 @@ export const streamGenerateProject = async (
 
         if (value) {
             buffer += decoder.decode(value, { stream: true });
+            buffer = buffer.replace(/\r\n/g, "\n");
             flushBuffer();
             if (donePayload) {
                 await stopStream();
@@ -153,7 +137,8 @@ export const streamGenerateProject = async (
         }
 
         if (done) {
-            buffer += decoder.decode(undefined, { stream: true });
+            buffer += decoder.decode();
+            buffer = buffer.replace(/\r\n/g, "\n");
             flushBuffer(true);
             break;
         }
@@ -162,6 +147,32 @@ export const streamGenerateProject = async (
     if (donePayload) {
         await onDone?.(donePayload);
     }
+
+    return { doneReceived: Boolean(donePayload), donePayload };
+};
+
+export const streamGenerateProject = async (
+    oplId,
+    userId,
+    filename,
+    { onProgress, onDone, onError, signal } = {}
+) => {
+    const params = new URLSearchParams({
+        opl_id: oplId,
+        user_id: userId,
+        filename: filename || "generated_project.zip",
+    });
+
+    const response = await fetch(`${API_URL}/agent/generate?${params}`, {
+        headers: { Accept: "text/event-stream" },
+        signal,
+    });
+
+    if (!response.ok || !response.body) {
+        throw new Error(`Generation stream failed (${response.status})`);
+    }
+
+    await consumeSseStream(response, { onProgress, onDone, onError });
 };
 
 export const getMyProjects = async (userId, { skip = 0, limit = 20 } = {}) => {
@@ -296,4 +307,162 @@ export const downloadGeneratedProject = async (downloadId, userId, filename, { s
 
     const blob = await response.blob();
     return { blob, filename: filename || "generated_project.zip" };
+};
+
+export const getRefinementHistory = async (oplId, userId, { signal } = {}) => {
+    if (!oplId || !userId) {
+        return { success: false, message: "Project ID and user ID are required" };
+    }
+    try {
+        const response = await axios.get(`${API_URL}/refine/${encodeURIComponent(oplId)}/history`, {
+            params: { user_id: userId },
+            signal,
+        });
+        if (response.data?.success) {
+            return response.data;
+        }
+    } catch (error) {
+        return {
+            success: false,
+            status: error.response?.status,
+            canceled: axios.isCancel(error) || error.code === "ERR_CANCELED",
+            message: error.response?.data?.message || error.message || "Failed to load refinement history",
+        };
+    }
+    return { success: false, message: "Failed to load refinement history" };
+};
+
+export const streamRefineProject = async ({
+    oplId,
+    userId,
+    message,
+    onProgress,
+    onDone,
+    onError,
+    signal,
+} = {}) => {
+    if (!oplId || !userId) {
+        throw new Error("Project ID and user ID are required");
+    }
+    if (!message?.trim()) {
+        throw new Error("Refinement message is required");
+    }
+
+    const response = await fetch(`${API_URL}/refine/${encodeURIComponent(oplId)}/chat`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+        },
+        body: JSON.stringify({ user_id: userId, message }),
+        signal,
+    });
+
+    if (!response.ok || !response.body) {
+        let parsedMessage = "";
+        try {
+            const payload = await response.json();
+            parsedMessage = payload?.message || "";
+        } catch {
+            /* keep default message */
+        }
+        const err = new Error(parsedMessage || `Refinement stream failed (${response.status})`);
+        err.status = response.status;
+        throw err;
+    }
+
+    return await consumeSseStream(response, { onProgress, onDone, onError });
+};
+
+export const revertLastRefinement = async (oplId, userId, { signal } = {}) => {
+    if (!oplId || !userId) {
+        return { success: false, message: "Project ID and user ID are required" };
+    }
+    try {
+        const response = await axios.post(
+            `${API_URL}/refine/${encodeURIComponent(oplId)}/revert`,
+            { user_id: userId },
+            { signal }
+        );
+        return response.data;
+    } catch (error) {
+        return {
+            success: false,
+            status: error.response?.status,
+            canceled: axios.isCancel(error) || error.code === "ERR_CANCELED",
+            message: error.response?.data?.message || error.message || "Failed to undo last change",
+        };
+    }
+};
+
+export const resetRefinementToOriginal = async (oplId, userId, { signal } = {}) => {
+    if (!oplId || !userId) {
+        return { success: false, message: "Project ID and user ID are required" };
+    }
+    try {
+        const response = await axios.post(
+            `${API_URL}/refine/${encodeURIComponent(oplId)}/reset`,
+            { user_id: userId },
+            { signal }
+        );
+        return response.data;
+    } catch (error) {
+        return {
+            success: false,
+            status: error.response?.status,
+            canceled: axios.isCancel(error) || error.code === "ERR_CANCELED",
+            message: error.response?.data?.message || error.message || "Failed to reset to original",
+        };
+    }
+};
+
+export const downloadOriginalProject = async (oplId, userId, fallbackFilename, { signal } = {}) => {
+    const params = new URLSearchParams({ user_id: userId });
+
+    const response = await fetch(
+        `${API_URL}/refine/${encodeURIComponent(oplId)}/download-original?${params}`,
+        { signal }
+    );
+
+    if (!response.ok) {
+        let message = `Download failed (${response.status})`;
+        try {
+            const payload = await response.json();
+            message = payload.message || message;
+        } catch {
+            /* keep default message */
+        }
+        throw new Error(message);
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("application/json")) {
+        const payload = await response.json();
+        throw new Error(payload.message || "Download failed");
+    }
+
+    let filename = "";
+    const disposition = response.headers.get("content-disposition") || "";
+    const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+    if (utf8Match?.[1]) {
+        const raw = utf8Match[1].trim().replace(/^"|"$/g, "");
+        try {
+            filename = decodeURIComponent(raw);
+        } catch {
+            filename = raw;
+        }
+    } else {
+        const plainMatch = disposition.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i);
+        const raw = (plainMatch?.[1] || plainMatch?.[2] || "").trim();
+        if (raw) {
+            try {
+                filename = decodeURIComponent(raw);
+            } catch {
+                filename = raw;
+            }
+        }
+    }
+
+    const blob = await response.blob();
+    return { blob, filename: filename || fallbackFilename || "generated_project_original.zip" };
 };
