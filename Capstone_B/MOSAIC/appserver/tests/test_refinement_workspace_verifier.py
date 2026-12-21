@@ -446,6 +446,43 @@ class TestRefinementWorkspace(unittest.TestCase):
         finally:
             shutil.rmtree(ext_cache, ignore_errors=True)
 
+    def test_zip_unc_null_byte_and_entry_limit_rejected(self) -> None:
+        for bad_name in ("\\\\server\\share\\evil.txt", "//server/share/evil.txt"):
+            info = zipfile.ZipInfo(bad_name)
+            data = _make_zip({}, extra_infos=[(info, b"x")])
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(WorkspaceError):
+                    RefinementWorkspace(data)
+
+        # Python's zipfile truncates filenames at '\x00' on both write and read,
+        # so test _validate_zip_entry directly plus the workspace path guard.
+        from agent.refinement.workspace import _validate_zip_entry
+
+        null_info = zipfile.ZipInfo("placeholder")
+        null_info.filename = "a\x00b.txt"
+        with self.assertRaises(WorkspaceError):
+            _validate_zip_entry(null_info)
+
+        with RefinementWorkspace(_make_zip(_minimal_project_files())) as ws:
+            with self.assertRaises(WorkspaceError):
+                ws.read_file("a\x00b.txt")
+
+        too_many = {f"src/f{i}.txt": "x" for i in range(501)}
+        with self.assertRaises(WorkspaceError):
+            RefinementWorkspace(_make_zip(too_many))
+
+    @unittest.skipUnless(os.name == "nt", "Windows NTFS case-insensitivity guard test")
+    def test_windows_case_insensitive_protected_and_excluded_guards(self) -> None:
+        with RefinementWorkspace(_make_zip(_minimal_project_files())) as ws:
+            with self.assertRaises(WorkspaceError):
+                ws.delete_file("BACKEND/APP.PY")
+            with self.assertRaises(WorkspaceError):
+                ws.delete_file("frontend/src/app.jsx")
+            with self.assertRaises(WorkspaceError):
+                ws.write_file("NODE_MODULES/pkg/index.js", "bad")
+            assert ws.root is not None
+            self.assertTrue((ws.root / "backend" / "app.py").is_file())
+
 
 class TestProjectVerifierOffline(unittest.TestCase):
     """Fast offline Layer 1 verifier tests using minimal synthetic projects."""
