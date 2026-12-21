@@ -502,22 +502,72 @@ class TestProjectVerifierOffline(unittest.TestCase):
         self.assertTrue(res["route_alignment_ok"])
         self.assertTrue(res["details"]["browser_check_skipped"])
 
-    def test_phase2_browser_check_hook_warning(self) -> None:
-        verifier = ProjectVerifier()
+    def test_phase2_browser_check_delegates_to_browser_verifier(self) -> None:
+        fake_png = b"\x89PNG\r\n\x1a\nfake"
+        fake_bv = mock.MagicMock()
+        fake_bv.verify_in_browser.return_value = {
+            "browser_ok": True,
+            "visual_ok": True,
+            "browser_check_skipped": False,
+            "dom_empty": False,
+            "console_errors": [],
+            "page_errors": [],
+            "network_errors": [],
+            "visual_summary": "Rendered cleanly.",
+            "visual_issues": [],
+            "screenshot_bytes": fake_png,
+        }
+        verifier = ProjectVerifier(browser_verifier=fake_bv)
+        transient_out: dict[str, object] = {}
         with RefinementWorkspace(_make_zip(_minimal_project_files())) as ws:
             res = verifier.verify_project(
                 ws,
                 run_build=False,
                 run_backend_boot=False,
                 run_browser_check=True,
+                user_request="Check layout",
+                transient_out=transient_out,
             )
-        self.assertTrue(res["passed"])
-        self.assertTrue(res["details"]["browser_check_skipped"])
-        warnings = res["details"]["warnings"]
-        self.assertTrue(
-            any("Phase" in w or "Milestone 6" in w for w in warnings),
-            f"Expected Phase 2 / Milestone 6 warning, got: {warnings}",
-        )
+            self.assertTrue(res["passed"])
+            self.assertTrue(res["browser_ok"])
+            self.assertTrue(res["visual_ok"])
+            self.assertFalse(res["browser_check_skipped"])
+            self.assertFalse(res["details"]["browser_check_skipped"])
+            self.assertEqual(res["visual_summary"], "Rendered cleanly.")
+            self.assertNotIn("screenshot_bytes", res)
+            self.assertNotIn("screenshot_bytes", res["details"])
+            self.assertEqual(transient_out.get("screenshot_bytes"), fake_png)
+            self.assertEqual(verifier.last_screenshot_bytes, fake_png)
+            fake_bv.verify_in_browser.assert_called_once()
+            self.assertEqual(
+                fake_bv.verify_in_browser.call_args.kwargs.get("user_request"),
+                "Check layout",
+            )
+
+            for fail_key in ("browser_ok", "visual_ok"):
+                with self.subTest(fail_key=fail_key):
+                    fail_payload = {
+                        "browser_ok": True,
+                        "visual_ok": True,
+                        "browser_check_skipped": False,
+                        "dom_empty": False,
+                        "console_errors": [],
+                        "page_errors": [],
+                        "network_errors": [],
+                        "visual_summary": "Issue detected.",
+                        "visual_issues": ["Layout overlap"] if fail_key == "visual_ok" else [],
+                        "screenshot_bytes": None,
+                    }
+                    fail_payload[fail_key] = False
+                    fake_bv.verify_in_browser.return_value = fail_payload
+                    fail_res = verifier.verify_project(
+                        ws,
+                        run_build=False,
+                        run_backend_boot=False,
+                        run_browser_check=True,
+                    )
+                    self.assertFalse(fail_res["passed"])
+                    self.assertFalse(fail_res[fail_key])
 
     def test_broken_python_syntax_fails(self) -> None:
         files = _minimal_project_files(app_py="def broken(:\n    pass\n")

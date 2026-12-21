@@ -24,7 +24,7 @@ from agent.tool_helpers.execution_readiness import (
 from agent.tool_helpers.js_syntax import check_js_syntax
 from config import CONFIG
 
-from .tools import RefinementTools
+from .tools import RefinementTools, _invoke_verifier, _sanitize_for_adk
 from .verifier import ProjectVerifier
 from .workspace import RefinementWorkspace, WorkspaceError
 
@@ -121,6 +121,13 @@ def _format_verification_for_payload(raw: dict[str, Any] | None) -> dict[str, An
             "vite_build_ok": False,
             "backend_boot_ok": False,
             "route_alignment_ok": False,
+            "browser_ok": True,
+            "visual_ok": True,
+            "browser_check_skipped": True,
+            "console_errors": [],
+            "network_errors": [],
+            "visual_summary": "",
+            "visual_issues": [],
             "summary": "Verification was not run.",
             "errors": ["Verification result unavailable."],
         }
@@ -133,6 +140,25 @@ def _format_verification_for_payload(raw: dict[str, Any] | None) -> dict[str, An
         "vite_build_ok": bool(raw.get("vite_build_ok", False)),
         "backend_boot_ok": bool(raw.get("backend_boot_ok", False)),
         "route_alignment_ok": bool(raw.get("route_alignment_ok", False)),
+        "browser_ok": bool(raw.get("browser_ok", True)),
+        "visual_ok": bool(raw.get("visual_ok", True)),
+        "browser_check_skipped": bool(raw.get("browser_check_skipped", True)),
+        "console_errors": (
+            [str(item) for item in raw.get("console_errors", [])]
+            if isinstance(raw.get("console_errors"), list)
+            else []
+        ),
+        "network_errors": (
+            [str(item) for item in raw.get("network_errors", [])]
+            if isinstance(raw.get("network_errors"), list)
+            else []
+        ),
+        "visual_summary": str(raw.get("visual_summary") or ""),
+        "visual_issues": (
+            [str(item) for item in raw.get("visual_issues", [])]
+            if isinstance(raw.get("visual_issues"), list)
+            else []
+        ),
         "summary": str(raw.get("summary") or ""),
         "errors": errors,
     }
@@ -182,8 +208,11 @@ def _build_system_instruction() -> str:
         "`backend/app.py`.\n"
         "5. ALWAYS call `verify_project()` after making edits. If `passed` is `False`, "
         "inspect the returned error details (`syntax_errors`, `build_output_tail`, "
-        "`boot_log_tail`, `missing_routes`), fix the root cause, and re-run "
-        "`verify_project()` before replying.\n"
+        "`boot_log_tail`, `missing_routes`) as well as any Layer 2 browser/visual "
+        "failures (`browser_ok`, `visual_ok`, `console_errors`, `network_errors`, "
+        "`visual_summary`, `visual_issues`, stray `:5000` hardcoded URLs, and "
+        "CSS/layout typos such as invalid React inline style keys), fix the root "
+        "cause, and re-run `verify_project()` before replying.\n"
         "6. Finish with a concise plain-English summary stating what changed, which "
         "files were modified, and the final verification status."
     )
@@ -277,6 +306,7 @@ class RefinementService:
         verifier: ProjectVerifier | None = None,
         *,
         model: str | None = None,
+        vision_model: str | None = None,
         app_name: str | None = None,
         max_tool_calls: int = 20,
         max_history_turns: int = MAX_HISTORY_TURNS,
@@ -287,6 +317,7 @@ class RefinementService:
         self.db = db
         self.verifier = verifier or ProjectVerifier()
         self.model = model or CONFIG["gemini"]["model"]
+        self.vision_model = vision_model or CONFIG["gemini"].get("vision_model") or self.model
         self.app_name = app_name or f"{CONFIG['gemini']['app_name']}_refiner"
         self.max_tool_calls = max(1, int(max_tool_calls))
         self.max_history_turns = max(0, int(max_history_turns))
@@ -302,9 +333,14 @@ class RefinementService:
         *,
         on_zip_saved: Callable[[bytes, str], str] | None = None,
         run_browser_check: bool = False,
+        model: str | None = None,
+        vision_model: str | None = None,
+        on_screenshot_captured: Callable[[bytes], None] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Run one refinement turn and yield structured progress/done/error events."""
         start_time = time.monotonic()
+        effective_model = model or self.model
+        effective_vision_model = vision_model or self.vision_model
 
         cleaned_message = (user_message or "").strip()
         if not cleaned_message:
@@ -347,6 +383,8 @@ class RefinementService:
                 run_backend_boot=self.run_backend_boot,
                 run_browser_check=run_browser_check,
                 cancel_event=cancel_event,
+                user_request=cleaned_message,
+                vision_model=effective_vision_model,
             )
 
             system_instruction = _build_system_instruction()
@@ -364,7 +402,7 @@ class RefinementService:
                 try:
                     runner = self.runner_factory(
                         app_name=self.app_name,
-                        model=self.model,
+                        model=effective_model,
                         instruction=system_instruction,
                         adk_tools=tools.adk_tools(),
                     )
@@ -415,22 +453,58 @@ class RefinementService:
                 return
 
             if tools.last_verification is None or tools.dirty_since_last_verify:
+                verify_msg = (
+                    "Running Playwright browser & visual check..."
+                    if run_browser_check
+                    else "Running Layer 1 verification"
+                )
                 yield {
                     "type": "progress",
                     "step": "verifying",
-                    "message": "Running Layer 1 verification",
+                    "message": verify_msg,
                     "tool": "verify_project",
                 }
+                transient_out: dict[str, Any] = {}
                 try:
-                    tools.last_verification = self.verifier.verify_project(
+                    raw_verification = _invoke_verifier(
+                        self.verifier,
                         workspace,
                         run_build=self.run_build,
                         run_backend_boot=self.run_backend_boot,
                         run_browser_check=run_browser_check,
+                        user_request=cleaned_message,
+                        vision_model=effective_vision_model,
+                        transient_out=transient_out,
                     )
+                    raw_screenshot = transient_out.get("screenshot_bytes")
+                    if (
+                        not isinstance(raw_screenshot, (bytes, bytearray, memoryview))
+                        or len(raw_screenshot) == 0
+                    ):
+                        candidate = (
+                            raw_verification.get("screenshot_bytes")
+                            if isinstance(raw_verification, dict)
+                            else None
+                        )
+                        if (
+                            isinstance(candidate, (bytes, bytearray, memoryview))
+                            and len(candidate) > 0
+                        ):
+                            raw_screenshot = candidate
+                        else:
+                            raw_screenshot = getattr(self.verifier, "last_screenshot_bytes", None)
+                    if (
+                        isinstance(raw_screenshot, (bytes, bytearray, memoryview))
+                        and len(raw_screenshot) > 0
+                    ):
+                        tools.last_screenshot_bytes = bytes(raw_screenshot)
+                    else:
+                        tools.last_screenshot_bytes = None
+                    tools.last_verification = _sanitize_for_adk(raw_verification)
                 except WorkspaceError:
                     raise
                 except Exception as exc:
+                    tools.last_screenshot_bytes = None
                     tools.last_verification = {
                         "passed": False,
                         "syntax_ok": False,
@@ -501,6 +575,9 @@ class RefinementService:
 
             saved = save_res["data"]
             download_id = on_zip_saved(new_zip_bytes, filename) if on_zip_saved is not None else None
+
+            if tools.last_screenshot_bytes and on_screenshot_captured is not None:
+                on_screenshot_captured(tools.last_screenshot_bytes)
 
             done_payload = {
                 "type": "done",

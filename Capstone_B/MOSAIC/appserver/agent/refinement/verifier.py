@@ -638,11 +638,16 @@ class ProjectVerifier:
         install_timeout: int = 300,
         build_timeout: int = 180,
         boot_timeout: int = 45,
+        browser_verifier: Any | None = None,
+        vision_model: str | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _DEFAULT_CACHE_DIR
         self.install_timeout = install_timeout
         self.build_timeout = build_timeout
         self.boot_timeout = boot_timeout
+        self.browser_verifier = browser_verifier
+        self.vision_model = vision_model
+        self.last_screenshot_bytes: bytes | None = None
 
     def verify_project(
         self,
@@ -651,10 +656,25 @@ class ProjectVerifier:
         run_build: bool = True,
         run_backend_boot: bool = True,
         run_browser_check: bool = False,
+        user_request: str = "",
+        vision_model: str | None = None,
+        transient_out: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute syntax, Vite build, Flask boot, and route alignment checks."""
+        """Execute Layer 1 checks and optional Layer 2 browser/visual verification."""
         if workspace.root is None or not workspace.root.exists():
             raise WorkspaceError("Workspace directory does not exist")
+
+        self.last_screenshot_bytes = None
+
+        browser_check_skipped = True
+        browser_ok = True
+        visual_ok = True
+        console_errors: list[str] = []
+        network_errors: list[str] = []
+        page_errors: list[str] = []
+        dom_empty = False
+        visual_summary = ""
+        visual_issues: list[str] = []
 
         errors: list[str] = []
         details: dict[str, Any] = {
@@ -669,52 +689,147 @@ class ProjectVerifier:
             "node_cache_hit": None,
             "venv_cache_hit": None,
             "browser_check_skipped": True,
+            "page_errors": page_errors,
+            "dom_empty": dom_empty,
         }
-
-        if run_browser_check:
-            details["warnings"].append(
-                "Browser visual verification is not yet implemented in Phase 1 (Milestone 6)."
-            )
 
         syntax_ok = self._check_syntax(workspace, errors, details)
 
+        cached_nm: Path | None = None
         if run_build:
-            vite_build_ok = self._check_frontend_build(workspace, errors, details)
+            cached_nm = self._ensure_node_modules_cache(workspace, errors, details)
+            if cached_nm is None:
+                vite_build_ok = False
+            else:
+                vite_build_ok = self._check_frontend_build(
+                    workspace, errors, details, cached_nm=cached_nm
+                )
         else:
             vite_build_ok = True
             details["node_cache_hit"] = None
 
+        venv_python: Path | None = None
         live_routes: list[dict[str, Any]] | None = None
         if run_backend_boot:
-            backend_boot_ok, live_routes = self._check_backend_boot(workspace, errors, details)
+            venv_python = self._ensure_venv_cache(workspace, errors, details)
+            if venv_python is None:
+                backend_boot_ok = False
+                live_routes = None
+            else:
+                backend_boot_ok, live_routes = self._check_backend_boot(
+                    workspace, errors, details, venv_python=venv_python
+                )
         else:
             backend_boot_ok = True
             details["venv_cache_hit"] = None
 
         route_alignment_ok = self._check_route_alignment(workspace, live_routes, errors, details)
 
-        passed = syntax_ok and vite_build_ok and backend_boot_ok and route_alignment_ok
+        layer1_passed = syntax_ok and vite_build_ok and backend_boot_ok and route_alignment_ok
+
+        if run_browser_check and layer1_passed:
+            if self.browser_verifier is None:
+                from .browser_verifier import BrowserVerifier
+
+                if cached_nm is None:
+                    cached_nm = self._ensure_node_modules_cache(workspace, errors, details)
+                if venv_python is None:
+                    venv_python = self._ensure_venv_cache(workspace, errors, details)
+                bv = BrowserVerifier(vision_model=self.vision_model)
+            else:
+                bv = self.browser_verifier
+
+            browser_res = bv.verify_in_browser(
+                workspace,
+                user_request=user_request,
+                node_modules_cache=cached_nm,
+                venv_python=venv_python,
+                vision_model=vision_model or self.vision_model,
+            )
+
+            screenshot_bytes = browser_res.get("screenshot_bytes")
+            if isinstance(screenshot_bytes, (bytes, bytearray)) and screenshot_bytes:
+                raw_png = bytes(screenshot_bytes)
+                self.last_screenshot_bytes = raw_png
+                if transient_out is not None:
+                    transient_out["screenshot_bytes"] = raw_png
+
+            browser_check_skipped = bool(browser_res.get("browser_check_skipped", False))
+            browser_ok = bool(browser_res.get("browser_ok", True))
+            visual_ok = bool(browser_res.get("visual_ok", True))
+            dom_empty = bool(browser_res.get("dom_empty", False))
+            console_errors = [str(x) for x in (browser_res.get("console_errors") or [])]
+            page_errors = [str(x) for x in (browser_res.get("page_errors") or [])]
+            network_errors = [str(x) for x in (browser_res.get("network_errors") or [])]
+            visual_summary = str(browser_res.get("visual_summary") or "")
+            visual_issues = [str(x) for x in (browser_res.get("visual_issues") or [])]
+
+            details["browser_check_skipped"] = browser_check_skipped
+            details["page_errors"] = page_errors
+            details["dom_empty"] = dom_empty
+
+            if not browser_check_skipped:
+                if dom_empty:
+                    errors.append("Browser check failed: #root rendered empty (blank screen).")
+                for pe in page_errors:
+                    errors.append(f"Browser page error: {pe}")
+                for ce in console_errors:
+                    errors.append(f"Browser console error: {ce}")
+                for ne in network_errors:
+                    errors.append(f"Browser network error: {ne}")
+                if not visual_ok:
+                    for vi in visual_issues:
+                        errors.append(f"Visual issue: {vi}")
+                    if not visual_issues:
+                        errors.append("Visual verification reported an issue.")
+                passed = layer1_passed and browser_ok and visual_ok
+            else:
+                passed = layer1_passed
+                if visual_summary:
+                    details["warnings"].append(visual_summary)
+        else:
+            passed = layer1_passed
+
         if passed:
             skipped: list[str] = []
             if not run_build:
                 skipped.append("vite_build")
             if not run_backend_boot:
                 skipped.append("backend_boot")
-            if skipped:
-                summary = f"All Layer 1 checks passed (skipped: {', '.join(skipped)})."
+            if run_browser_check and not browser_check_skipped:
+                if skipped:
+                    summary = (
+                        f"All Layer 1 and Layer 2 browser/visual checks passed "
+                        f"(skipped: {', '.join(skipped)})."
+                    )
+                else:
+                    summary = "All Layer 1 and Layer 2 browser/visual checks passed."
             else:
-                summary = "All Layer 1 checks passed."
+                if skipped:
+                    summary = f"All Layer 1 checks passed (skipped: {', '.join(skipped)})."
+                else:
+                    summary = "All Layer 1 checks passed."
         else:
-            failed: list[str] = []
+            failed_l1: list[str] = []
             if not syntax_ok:
-                failed.append("syntax")
+                failed_l1.append("syntax")
             if not vite_build_ok:
-                failed.append("vite_build")
+                failed_l1.append("vite_build")
             if not backend_boot_ok:
-                failed.append("backend_boot")
+                failed_l1.append("backend_boot")
             if not route_alignment_ok:
-                failed.append("route_alignment")
-            summary = f"Layer 1 verification failed: {', '.join(failed)}."
+                failed_l1.append("route_alignment")
+            failed_l2: list[str] = []
+            if not browser_check_skipped:
+                if not browser_ok:
+                    failed_l2.append("browser")
+                if not visual_ok:
+                    failed_l2.append("visual")
+            failed = failed_l1 + failed_l2
+            if failed_l2:
+                summary = f"Verification failed: {', '.join(failed)}."
+            else:
+                summary = f"Layer 1 verification failed: {', '.join(failed)}."
 
         return {
             "passed": passed,
@@ -722,6 +837,13 @@ class ProjectVerifier:
             "vite_build_ok": vite_build_ok,
             "backend_boot_ok": backend_boot_ok,
             "route_alignment_ok": route_alignment_ok,
+            "browser_ok": browser_ok,
+            "visual_ok": visual_ok,
+            "browser_check_skipped": browser_check_skipped,
+            "console_errors": console_errors,
+            "network_errors": network_errors,
+            "visual_summary": visual_summary,
+            "visual_issues": visual_issues,
             "summary": summary,
             "errors": errors,
             "details": details,
@@ -782,19 +904,19 @@ class ProjectVerifier:
             return False
         return True
 
-    def _check_frontend_build(
+    def _ensure_node_modules_cache(
         self,
         workspace: RefinementWorkspace,
         errors: list[str],
         details: dict[str, Any],
-    ) -> bool:
+    ) -> Path | None:
         assert workspace.root is not None
         frontend_dir = workspace.root / "frontend"
         pkg_path = frontend_dir / "package.json"
         if not pkg_path.is_file():
             errors.append("Frontend build failed: frontend/package.json is missing.")
             details["node_cache_hit"] = None
-            return False
+            return None
 
         lock_path = frontend_dir / "package-lock.json"
         hasher = hashlib.sha256()
@@ -808,59 +930,194 @@ class ProjectVerifier:
         ready_marker = cache_entry / ".ready"
         cached_nm = cache_entry / "node_modules"
         npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
-        npx_cmd = "npx.cmd" if os.name == "nt" else "npx"
         env = _subprocess_env()
 
         if cached_nm.is_dir() and ready_marker.is_file():
             details["node_cache_hit"] = True
-        else:
-            lock_timeout = max(self.install_timeout, 30)
-            try:
-                with _cache_key_lock(self.cache_dir, f"node_{key}", timeout=lock_timeout):
-                    if cached_nm.is_dir() and ready_marker.is_file():
-                        details["node_cache_hit"] = True
-                    else:
-                        details["node_cache_hit"] = False
-                        shutil.rmtree(cache_entry, ignore_errors=True)
-                        cache_entry.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(pkg_path, cache_entry / "package.json")
-                        if lock_path.is_file():
-                            shutil.copy2(lock_path, cache_entry / "package-lock.json")
+            return cached_nm
 
-                        try:
-                            install_rc, install_tail, install_timed_out = _run_with_tree_timeout(
-                                [npm_cmd, "install", "--no-audit", "--no-fund"],
-                                cwd=cache_entry,
-                                timeout=self.install_timeout,
-                                env=env,
-                            )
-                        except OSError as exc:
-                            details["build_output_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
-                            errors.append(f"Frontend npm install failed to execute: {exc}")
-                            shutil.rmtree(cache_entry, ignore_errors=True)
-                            return False
+        lock_timeout = max(self.install_timeout, 30)
+        try:
+            with _cache_key_lock(self.cache_dir, f"node_{key}", timeout=lock_timeout):
+                if cached_nm.is_dir() and ready_marker.is_file():
+                    details["node_cache_hit"] = True
+                    return cached_nm
 
-                        if install_timed_out:
-                            details["build_output_tail"] = install_tail
-                            errors.append(
-                                f"Frontend npm install timed out after {self.install_timeout}s."
-                            )
-                            shutil.rmtree(cache_entry, ignore_errors=True)
-                            return False
-
-                        if install_rc != 0 or not cached_nm.is_dir():
-                            details["build_output_tail"] = install_tail
-                            errors.append(
-                                f"Frontend npm install failed with exit code {install_rc}."
-                            )
-                            shutil.rmtree(cache_entry, ignore_errors=True)
-                            return False
-
-                        _write_ready_marker(ready_marker)
-            except TimeoutError as exc:
                 details["node_cache_hit"] = False
-                errors.append(f"Frontend build cache lock failed: {exc}")
+                shutil.rmtree(cache_entry, ignore_errors=True)
+                cache_entry.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pkg_path, cache_entry / "package.json")
+                if lock_path.is_file():
+                    shutil.copy2(lock_path, cache_entry / "package-lock.json")
+
+                try:
+                    install_rc, install_tail, install_timed_out = _run_with_tree_timeout(
+                        [npm_cmd, "install", "--no-audit", "--no-fund"],
+                        cwd=cache_entry,
+                        timeout=self.install_timeout,
+                        env=env,
+                    )
+                except OSError as exc:
+                    details["build_output_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
+                    errors.append(f"Frontend npm install failed to execute: {exc}")
+                    shutil.rmtree(cache_entry, ignore_errors=True)
+                    return None
+
+                if install_timed_out:
+                    details["build_output_tail"] = install_tail
+                    errors.append(
+                        f"Frontend npm install timed out after {self.install_timeout}s."
+                    )
+                    shutil.rmtree(cache_entry, ignore_errors=True)
+                    return None
+
+                if install_rc != 0 or not cached_nm.is_dir():
+                    details["build_output_tail"] = install_tail
+                    errors.append(
+                        f"Frontend npm install failed with exit code {install_rc}."
+                    )
+                    shutil.rmtree(cache_entry, ignore_errors=True)
+                    return None
+
+                _write_ready_marker(ready_marker)
+                return cached_nm
+        except TimeoutError as exc:
+            details["node_cache_hit"] = False
+            errors.append(f"Frontend build cache lock failed: {exc}")
+            return None
+
+    def _ensure_venv_cache(
+        self,
+        workspace: RefinementWorkspace,
+        errors: list[str],
+        details: dict[str, Any],
+    ) -> Path | None:
+        assert workspace.root is not None
+        backend_dir = workspace.root / "backend"
+        app_path = backend_dir / "app.py"
+        if not app_path.is_file():
+            errors.append("Backend boot failed: backend/app.py is missing.")
+            details["venv_cache_hit"] = None
+            return None
+
+        req_path = backend_dir / "requirements.txt"
+        hasher = hashlib.sha256()
+        hasher.update(req_path.read_bytes() if req_path.is_file() else b"")
+        key = hasher.hexdigest()[:16]
+
+        cache_entry = self.cache_dir / "venv_cache" / key
+        ready_marker = cache_entry / ".ready"
+        if os.name == "nt":
+            venv_python = cache_entry / "Scripts" / "python.exe"
+        else:
+            venv_python = cache_entry / "bin" / "python"
+        env = _subprocess_env()
+
+        if venv_python.is_file() and ready_marker.is_file():
+            details["venv_cache_hit"] = True
+            return venv_python
+
+        lock_timeout = max(self.install_timeout, 30)
+        try:
+            with _cache_key_lock(self.cache_dir, f"venv_{key}", timeout=lock_timeout):
+                if venv_python.is_file() and ready_marker.is_file():
+                    details["venv_cache_hit"] = True
+                    return venv_python
+
+                details["venv_cache_hit"] = False
+                shutil.rmtree(cache_entry, ignore_errors=True)
+                cache_entry.parent.mkdir(parents=True, exist_ok=True)
+
+                try:
+                    venv_proc = subprocess.run(
+                        [sys.executable, "-m", "venv", str(cache_entry)],
+                        timeout=self.install_timeout,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
+                    errors.append(
+                        f"Backend venv creation timed out after {self.install_timeout}s."
+                    )
+                    shutil.rmtree(cache_entry, ignore_errors=True)
+                    return None
+                except OSError as exc:
+                    details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
+                    errors.append(f"Backend venv creation failed: {exc}")
+                    shutil.rmtree(cache_entry, ignore_errors=True)
+                    return None
+
+                if venv_proc.returncode != 0 or not venv_python.is_file():
+                    details["boot_log_tail"] = _coerce_output_tail(venv_proc.stdout)
+                    errors.append(
+                        f"Backend venv creation failed with exit code {venv_proc.returncode}."
+                    )
+                    shutil.rmtree(cache_entry, ignore_errors=True)
+                    return None
+
+                if _requirements_has_packages(req_path):
+                    try:
+                        pip_proc = subprocess.run(
+                            [str(venv_python), "-m", "pip", "install", "-r", str(req_path)],
+                            cwd=str(backend_dir),
+                            timeout=self.install_timeout,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=env,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
+                        errors.append(
+                            f"Backend pip install timed out after {self.install_timeout}s."
+                        )
+                        shutil.rmtree(cache_entry, ignore_errors=True)
+                        return None
+                    except OSError as exc:
+                        details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
+                        errors.append(f"Backend pip install failed to execute: {exc}")
+                        shutil.rmtree(cache_entry, ignore_errors=True)
+                        return None
+
+                    if pip_proc.returncode != 0:
+                        details["boot_log_tail"] = _coerce_output_tail(pip_proc.stdout)
+                        errors.append(
+                            f"Backend pip install failed with exit code {pip_proc.returncode}."
+                        )
+                        shutil.rmtree(cache_entry, ignore_errors=True)
+                        return None
+
+                _write_ready_marker(ready_marker)
+                return venv_python
+        except TimeoutError as exc:
+            details["venv_cache_hit"] = False
+            errors.append(f"Backend cache lock failed: {exc}")
+            return None
+
+    def _check_frontend_build(
+        self,
+        workspace: RefinementWorkspace,
+        errors: list[str],
+        details: dict[str, Any],
+        *,
+        cached_nm: Path | None = None,
+    ) -> bool:
+        assert workspace.root is not None
+        frontend_dir = workspace.root / "frontend"
+        if cached_nm is None:
+            cached_nm = self._ensure_node_modules_cache(workspace, errors, details)
+            if cached_nm is None:
                 return False
+
+        npx_cmd = "npx.cmd" if os.name == "nt" else "npx"
+        env = _subprocess_env()
 
         nm_link = frontend_dir / "node_modules"
         if _is_link_or_junction(nm_link):
@@ -924,112 +1181,21 @@ class ProjectVerifier:
         workspace: RefinementWorkspace,
         errors: list[str],
         details: dict[str, Any],
+        *,
+        venv_python: Path | None = None,
     ) -> tuple[bool, list[dict[str, Any]] | None]:
         assert workspace.root is not None
         backend_dir = workspace.root / "backend"
         app_path = backend_dir / "app.py"
-        if not app_path.is_file():
+        if venv_python is None:
+            venv_python = self._ensure_venv_cache(workspace, errors, details)
+            if venv_python is None:
+                return (False, None)
+        elif not app_path.is_file():
             errors.append("Backend boot failed: backend/app.py is missing.")
-            details["venv_cache_hit"] = None
             return (False, None)
 
-        req_path = backend_dir / "requirements.txt"
-        hasher = hashlib.sha256()
-        hasher.update(req_path.read_bytes() if req_path.is_file() else b"")
-        key = hasher.hexdigest()[:16]
-
-        cache_entry = self.cache_dir / "venv_cache" / key
-        ready_marker = cache_entry / ".ready"
-        if os.name == "nt":
-            venv_python = cache_entry / "Scripts" / "python.exe"
-        else:
-            venv_python = cache_entry / "bin" / "python"
         env = _subprocess_env()
-
-        if venv_python.is_file() and ready_marker.is_file():
-            details["venv_cache_hit"] = True
-        else:
-            lock_timeout = max(self.install_timeout, 30)
-            try:
-                with _cache_key_lock(self.cache_dir, f"venv_{key}", timeout=lock_timeout):
-                    if venv_python.is_file() and ready_marker.is_file():
-                        details["venv_cache_hit"] = True
-                    else:
-                        details["venv_cache_hit"] = False
-                        shutil.rmtree(cache_entry, ignore_errors=True)
-                        cache_entry.parent.mkdir(parents=True, exist_ok=True)
-
-                        try:
-                            venv_proc = subprocess.run(
-                                [sys.executable, "-m", "venv", str(cache_entry)],
-                                timeout=self.install_timeout,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT,
-                                text=True,
-                                encoding="utf-8",
-                                errors="replace",
-                                env=env,
-                            )
-                        except subprocess.TimeoutExpired as exc:
-                            details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
-                            errors.append(
-                                f"Backend venv creation timed out after {self.install_timeout}s."
-                            )
-                            shutil.rmtree(cache_entry, ignore_errors=True)
-                            return (False, None)
-                        except OSError as exc:
-                            details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
-                            errors.append(f"Backend venv creation failed: {exc}")
-                            shutil.rmtree(cache_entry, ignore_errors=True)
-                            return (False, None)
-
-                        if venv_proc.returncode != 0 or not venv_python.is_file():
-                            details["boot_log_tail"] = _coerce_output_tail(venv_proc.stdout)
-                            errors.append(
-                                f"Backend venv creation failed with exit code {venv_proc.returncode}."
-                            )
-                            shutil.rmtree(cache_entry, ignore_errors=True)
-                            return (False, None)
-
-                        if _requirements_has_packages(req_path):
-                            try:
-                                pip_proc = subprocess.run(
-                                    [str(venv_python), "-m", "pip", "install", "-r", str(req_path)],
-                                    cwd=str(backend_dir),
-                                    timeout=self.install_timeout,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT,
-                                    text=True,
-                                    encoding="utf-8",
-                                    errors="replace",
-                                    env=env,
-                                )
-                            except subprocess.TimeoutExpired as exc:
-                                details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
-                                errors.append(
-                                    f"Backend pip install timed out after {self.install_timeout}s."
-                                )
-                                shutil.rmtree(cache_entry, ignore_errors=True)
-                                return (False, None)
-                            except OSError as exc:
-                                details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
-                                errors.append(f"Backend pip install failed to execute: {exc}")
-                                shutil.rmtree(cache_entry, ignore_errors=True)
-                                return (False, None)
-
-                            if pip_proc.returncode != 0:
-                                details["boot_log_tail"] = _coerce_output_tail(pip_proc.stdout)
-                                errors.append(
-                                    f"Backend pip install failed with exit code {pip_proc.returncode}."
-                                )
-                                shutil.rmtree(cache_entry, ignore_errors=True)
-                                return (False, None)
-
-                        _write_ready_marker(ready_marker)
-            except TimeoutError as exc:
-                details["venv_cache_hit"] = False
-                errors.append(f"Backend cache lock failed: {exc}")
-                return (False, None)
 
         tmp_log = tempfile.NamedTemporaryFile(mode="wb", delete=False, suffix=".log")
         log_path = Path(tmp_log.name)
