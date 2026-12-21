@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { streamGenerateProject, downloadGeneratedProject, getOplEvaluation, launchProjectInVscode } from "../../services/UserService";
+import { streamGenerateProject, downloadGeneratedProject, downloadOriginalProject, getOplEvaluation, launchProjectInVscode } from "../../services/UserService";
 import OpenInVscodeButton from "../OpenInVscodeButton";
 import { isLocalhost } from "../../utils/isLocalhost";
 import RefinementChat from "./RefinementChat";
@@ -187,6 +187,7 @@ const Generate = () => {
     const [evaluationWarning, setEvaluationWarning] = useState("");
     const [projectFileName, setProjectFileName] = useState(filename);
     const [pendingDownload, setPendingDownload] = useState(null);
+    const [activeIteration, setActiveIteration] = useState(0);
 
     useEffect(() => {
         if (logScrollRef.current) {
@@ -222,6 +223,7 @@ const Generate = () => {
         setEvaluation(null);
         setEvaluationWarning("");
         setPendingDownload(null);
+        setActiveIteration(0);
         setProjectFileName(filename);
 
         const handleProgress = (payload) => {
@@ -373,7 +375,7 @@ const Generate = () => {
         };
     }, [oplId, userId, filename]);
 
-    const handleProjectUpdated = ({ downloadId, filename: nextFilename, evaluation: nextEvaluation }) => {
+    const handleProjectUpdated = ({ downloadId, filename: nextFilename, evaluation: nextEvaluation, activeIteration: nextActiveIteration }) => {
         if (downloadId) {
             setPendingDownload((prev) => ({
                 downloadId,
@@ -386,6 +388,36 @@ const Generate = () => {
         if (nextEvaluation && typeof nextEvaluation === "object") {
             setEvaluation(nextEvaluation);
             setEvaluationWarning("");
+        }
+        if (nextActiveIteration !== undefined) {
+            setActiveIteration(Number(nextActiveIteration));
+        }
+    };
+
+    const handleDownloadOriginal = async () => {
+        if (!oplId || !userId) return;
+
+        try {
+            const { blob, filename: originalFilename } = await downloadOriginalProject(
+                oplId,
+                userId,
+                projectFileName
+            );
+            downloadBlob(blob, originalFilename || projectFileName);
+        } catch (err) {
+            let message = err.message || "Download failed";
+            if (err.response?.data instanceof Blob) {
+                try {
+                    const text = await err.response.data.text();
+                    const errorPayload = JSON.parse(text);
+                    message = errorPayload.message || message;
+                } catch {
+                    /* keep default message */
+                }
+            } else if (err.response?.data?.message) {
+                message = err.response.data.message;
+            }
+            setEvaluationWarning(message);
         }
     };
 
@@ -502,8 +534,17 @@ const Generate = () => {
                                                 onClick={retryDownload}
                                                 className="text-sm font-medium text-violet-600 underline-offset-2 hover:underline"
                                             >
-                                                Download again
+                                                {activeIteration > 0 ? "Download Updated ZIP" : "Download again"}
                                             </button>
+                                            {activeIteration > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={handleDownloadOriginal}
+                                                    className="text-sm font-medium text-slate-600 underline-offset-2 hover:underline"
+                                                >
+                                                    Download Original
+                                                </button>
+                                            )}
                                         </div>
                                     )}
                                 </div>
@@ -584,7 +625,6 @@ const Generate = () => {
                                     oplId={oplId}
                                     userId={userId}
                                     filename={projectFileName}
-                                    downloadId={pendingDownload?.downloadId || null}
                                     onProjectUpdated={handleProjectUpdated}
                                 />
                             </div>

@@ -1,16 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import {
-    downloadGeneratedProject,
-    downloadOriginalProject,
-    downloadStoredProject,
     getRefinementHistory,
-    launchProjectInVscode,
-    launchStoredProjectInVscode,
     resetRefinementToOriginal,
     revertLastRefinement,
     streamRefineProject,
 } from "../../services/UserService";
-import OpenInVscodeButton from "../OpenInVscodeButton";
 
 const STEP_LABELS = {
     reading: "Reading",
@@ -35,18 +29,6 @@ const toZipFilename = (name) => {
     return `${base || trimmed}.zip`;
 };
 
-const triggerDownloadBlob = (blob, targetFilename) => {
-    if (!blob) return;
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = targetFilename || "project.zip";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
-};
-
 const formatTime = (timestamp) => {
     if (!timestamp) return "";
     const date = new Date(timestamp);
@@ -65,7 +47,6 @@ const RefinementChat = ({
     oplId,
     userId,
     filename,
-    downloadId = null,
     onProjectUpdated,
     compact = false,
 }) => {
@@ -77,8 +58,6 @@ const RefinementChat = ({
     const [refinementIterations, setRefinementIterations] = useState(0);
     const [revertCount, setRevertCount] = useState(0);
     const [canRevert, setCanRevert] = useState(false);
-    const [hasOriginal, setHasOriginal] = useState(false);
-    const [localDownloadId, setLocalDownloadId] = useState(null);
     const [currentFilename, setCurrentFilename] = useState(() => toZipFilename(filename));
     const [draft, setDraft] = useState("");
     const [isStreaming, setIsStreaming] = useState(false);
@@ -87,8 +66,6 @@ const RefinementChat = ({
     const [pendingUserMessage, setPendingUserMessage] = useState("");
     const [liveProgress, setLiveProgress] = useState(null);
     const [errorMessage, setErrorMessage] = useState("");
-    const [isDownloadingOriginal, setIsDownloadingOriginal] = useState(false);
-    const [isDownloadingLatest, setIsDownloadingLatest] = useState(false);
     const [expandedErrorMap, setExpandedErrorMap] = useState({});
 
     const chatAbortRef = useRef(null);
@@ -100,12 +77,10 @@ const RefinementChat = ({
 
     const isLoadingHistory = Boolean(requestKey) && loadedKey !== requestKey;
     const isBusy = isLoadingHistory || isStreaming || isApplyingAction;
-    const effectiveDownloadId = localDownloadId || downloadId || null;
     const displayFilename = currentFilename || toZipFilename(filename) || "project.zip";
 
     const sectionPad = compact ? "px-3.5 py-2.5" : "px-4 py-3";
     const threadPad = compact ? "p-3.5" : "p-4";
-    const latestDownloadLabel = activeIteration > 0 ? "Download Updated ZIP" : "Download Latest";
 
     useEffect(() => {
         filenameRef.current = filename;
@@ -138,8 +113,6 @@ const RefinementChat = ({
                     setRefinementIterations(Number(data.refinement_iterations ?? 0));
                     setRevertCount(Number(data.revert_count ?? 0));
                     setCanRevert(Boolean(data.can_revert));
-                    setHasOriginal(Boolean(data.has_original));
-                    setLocalDownloadId(null);
                     setCurrentFilename(
                         toZipFilename(data.file_name) || toZipFilename(filenameRef.current)
                     );
@@ -187,63 +160,6 @@ const RefinementChat = ({
             behavior: isStreaming ? "auto" : "smooth",
         });
     }, [history.length, pendingUserMessage, liveProgress?.message, isStreaming]);
-
-    const launchLatest = () => {
-        if (effectiveDownloadId) {
-            return launchProjectInVscode(effectiveDownloadId, userId);
-        }
-        return launchStoredProjectInVscode(oplId, userId);
-    };
-
-    const handleDownloadOriginal = async () => {
-        if (isBusy || isDownloadingOriginal || !oplId || !userId) return;
-        setIsDownloadingOriginal(true);
-        setErrorMessage("");
-
-        try {
-            const result = await downloadOriginalProject(oplId, userId, displayFilename);
-            if (!isMountedRef.current) return;
-            if (!result?.blob) {
-                setErrorMessage("Original project archive is unavailable.");
-                return;
-            }
-            triggerDownloadBlob(result.blob, result.filename || displayFilename);
-        } catch (err) {
-            if (isMountedRef.current && err?.name !== "AbortError") {
-                setErrorMessage(err?.message || "Failed to download original project.");
-            }
-        } finally {
-            if (isMountedRef.current) {
-                setIsDownloadingOriginal(false);
-            }
-        }
-    };
-
-    const handleDownloadLatest = async () => {
-        if (isBusy || isDownloadingLatest || !oplId || !userId) return;
-        setIsDownloadingLatest(true);
-        setErrorMessage("");
-
-        try {
-            const result = effectiveDownloadId
-                ? await downloadGeneratedProject(effectiveDownloadId, userId, displayFilename)
-                : await downloadStoredProject(oplId, userId, displayFilename);
-            if (!isMountedRef.current) return;
-            if (!result?.blob) {
-                setErrorMessage("Project archive is unavailable.");
-                return;
-            }
-            triggerDownloadBlob(result.blob, result.filename || displayFilename);
-        } catch (err) {
-            if (isMountedRef.current && err?.name !== "AbortError") {
-                setErrorMessage(err?.message || "Failed to download project archive.");
-            }
-        } finally {
-            if (isMountedRef.current) {
-                setIsDownloadingLatest(false);
-            }
-        }
-    };
 
     const handleConfirmAction = async () => {
         if (!pendingAction || isBusy || !oplId || !userId) return;
@@ -300,10 +216,6 @@ const RefinementChat = ({
             setRefinementIterations(nextIterations);
             setRevertCount(nextReverts);
             setCanRevert(Boolean(data.can_revert));
-            if (typeof data.has_original === "boolean") {
-                setHasOriginal(data.has_original);
-            }
-            setLocalDownloadId(nextDownloadId);
             setCurrentFilename(nextFilename);
             setHistory(Array.isArray(data.history) ? data.history : []);
             setPendingAction(null);
@@ -436,8 +348,6 @@ const RefinementChat = ({
                     setRefinementIterations(nextIterations);
                     setRevertCount(nextReverts);
                     setCanRevert(Boolean(payload?.can_revert));
-                    setHasOriginal(true);
-                    setLocalDownloadId(nextDownloadId);
                     setCurrentFilename(nextFilename);
 
                     onProjectUpdated?.({
@@ -672,32 +582,6 @@ const RefinementChat = ({
                 >
                     Reset to Original
                 </button>
-                <button
-                    type="button"
-                    onClick={handleDownloadOriginal}
-                    disabled={isBusy || isDownloadingOriginal || !oplId || !userId}
-                    title={
-                        hasOriginal
-                            ? "Download original generated version (v0)"
-                            : "Download original project archive"
-                    }
-                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                    {isDownloadingOriginal ? "Downloading..." : "Download Original"}
-                </button>
-                <button
-                    type="button"
-                    onClick={handleDownloadLatest}
-                    disabled={isBusy || isDownloadingLatest || !oplId || !userId}
-                    className="rounded-xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-3 py-1.5 text-xs font-semibold text-white shadow-sm shadow-violet-200/50 transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                    {isDownloadingLatest ? "Downloading..." : latestDownloadLabel}
-                </button>
-                <OpenInVscodeButton
-                    launch={launchLatest}
-                    disabled={isBusy || !oplId || !userId}
-                    className="rounded-xl border border-violet-300 bg-violet-50 px-3 py-1.5 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50"
-                />
             </div>
 
             {/* Inline confirmation bar */}
@@ -799,8 +683,6 @@ const RefinementChat = ({
                         ? entry.changed_files
                         : [];
                     const isReverted = entry.reverted === true;
-                    const isActiveUpdatedTurn =
-                        entry.iteration === activeIteration && !isReverted;
                     const durationLabel = formatDuration(entry.duration_seconds);
                     const hasToolCount =
                         entry.tool_calls_count !== null &&
@@ -865,31 +747,6 @@ const RefinementChat = ({
                                     <p className="mt-2 text-[11px] text-slate-400">
                                         {metaParts.join(" · ")}
                                     </p>
-
-                                    {isActiveUpdatedTurn && (
-                                        <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-violet-100 pt-2.5">
-                                            <button
-                                                type="button"
-                                                onClick={handleDownloadLatest}
-                                                disabled={
-                                                    isBusy ||
-                                                    isDownloadingLatest ||
-                                                    !oplId ||
-                                                    !userId
-                                                }
-                                                className="rounded-lg bg-gradient-to-r from-violet-400 to-fuchsia-400 px-2.5 py-1 text-xs font-semibold text-white shadow-xs transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
-                                            >
-                                                {isDownloadingLatest
-                                                    ? "Downloading..."
-                                                    : "Download Updated ZIP"}
-                                            </button>
-                                            <OpenInVscodeButton
-                                                launch={launchLatest}
-                                                disabled={isBusy || !oplId || !userId}
-                                                className="rounded-lg border border-violet-300 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50"
-                                            />
-                                        </div>
-                                    )}
                                 </div>
                             </div>
                         </div>
