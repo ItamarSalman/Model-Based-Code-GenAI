@@ -3,6 +3,7 @@ from flask_cors import CORS
 from api.users import userAPI
 from api.agent_api import agentAPI
 from api.files import filesAPI
+from api.refinement_api import refinementAPI
 from config import Config
 from extensions import init_mongo
 from messages import start_message, success_message, error_message, info_message
@@ -53,6 +54,7 @@ if __name__ == "__main__":
     app.register_blueprint(userAPI)
     app.register_blueprint(agentAPI)
     app.register_blueprint(filesAPI)
+    app.register_blueprint(refinementAPI)
 
     # Get the port
     port = int(CONFIG["server"]["port"])

@@ -25,7 +25,7 @@ import agent as agent_module
 from extensions import gemini_api_health_check
 from config import CONFIG
 from services.progress_tracker import GenerationProgressTracker
-from services.zip_cache import ZIPCache
+from services.zip_cache import ZIP_CACHE, ZIPCache
 from services.project_launcher import launch_project_in_vscode
 
 # Create the agent API blueprint
@@ -36,9 +36,6 @@ MAX_AGENT_ITERATIONS = 10
 
 # Max retries for the agent generation
 RETRIES = 3
-
-# ZIP cache
-ZIP_CACHE = ZIPCache()
 
 def _agent_health_check() -> dict[str, Any]:
     """
@@ -334,7 +331,11 @@ def launch_project():
             error_message("agentAPI", f"Launch failed, download not found or expired: {download_id}")
             return jsonify({"success": False, "message": "Download not found or expired"}), 404
 
-        result = launch_project_in_vscode(entry["zip_bytes"], entry["filename"])
+        result = launch_project_in_vscode(
+            entry["zip_bytes"],
+            entry["filename"],
+            version_suffix=entry.get("version_suffix"),
+        )
         success_message("agentAPI", f"Launched project at {result['extract_path']}")
         return jsonify({"success": True, "data": result}), 200
     except RuntimeError as exc:

@@ -36,6 +36,9 @@ def _serialize_project_summary(doc: dict) -> dict:
         "syntax_score": doc.get("syntax_score"),
         "exec_score": doc.get("exec_score"),
         "has_generated_code": bool(doc.get("has_generated_code")),
+        "refinement_iterations": int(doc.get("refinement_iterations") or 0),
+        "active_iteration": int(doc.get("active_iteration") or 0),
+        "revert_count": int(doc.get("revert_count") or 0),
     }
 
 
@@ -161,6 +164,9 @@ def get_my_projects(user_id: str):
                     "graph_coverage_score": 1,
                     "syntax_score": 1,
                     "exec_score": 1,
+                    "refinement_iterations": 1,
+                    "active_iteration": 1,
+                    "revert_count": 1,
                 },
             )
             .sort("created_at", -1)
@@ -238,7 +244,10 @@ def download_generated_project(opl_id: str):
         return jsonify({"success": False, "message": "user_id is required"}), 400
 
     try:
-        doc = coll.find_one({"_id": ObjectId(opl_id), "user_id": user_id})
+        doc = coll.find_one(
+            {"_id": ObjectId(opl_id), "user_id": user_id},
+            {"generated_code": 1, "file_name": 1},
+        )
     except Exception:
         doc = None
 
@@ -277,7 +286,10 @@ def launch_stored_project(opl_id: str):
         return jsonify({"success": False, "message": "user_id is required"}), 400
 
     try:
-        doc = coll.find_one({"_id": ObjectId(opl_id), "user_id": user_id})
+        doc = coll.find_one(
+            {"_id": ObjectId(opl_id), "user_id": user_id},
+            {"generated_code": 1, "file_name": 1, "active_iteration": 1},
+        )
     except Exception:
         doc = None
 
@@ -292,8 +304,11 @@ def launch_stored_project(opl_id: str):
     if not file_name.lower().endswith(".zip"):
         file_name = file_name.rsplit(".", 1)[0] + ".zip" if "." in file_name else f"{file_name}.zip"
 
+    active_iteration = int(doc.get("active_iteration") or 0)
+    version_suffix = f"v{active_iteration}" if active_iteration > 0 else None
+
     try:
-        result = launch_project_in_vscode(zip_bytes, file_name)
+        result = launch_project_in_vscode(zip_bytes, file_name, version_suffix=version_suffix)
         success_message("filesAPI", f"Launched stored project at {result['extract_path']}")
         return jsonify({"success": True, "data": result}), 200
     except RuntimeError as exc:
