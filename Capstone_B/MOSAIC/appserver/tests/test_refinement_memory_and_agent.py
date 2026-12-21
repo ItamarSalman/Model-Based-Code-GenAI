@@ -186,7 +186,6 @@ def _make_history_entry(
     errors: list[str] | None = None,
 ) -> dict[str, Any]:
     return {
-        "prompt": prompt,
         "user_message": prompt,
         "assistant_message": assistant_message,
         "changed_files": (
@@ -760,7 +759,7 @@ class TestRefinementMemory(_DBConfigPatchMixin, unittest.TestCase):
         assert raw is not None
         self.assertEqual(raw["generated_code"], self.zip_0)
         self.assertTrue(raw["refinement_history"][0]["reverted"])
-        self.assertEqual(raw["refinement_history"][-1]["type"], "revert")
+        self.assertEqual(raw["refinement_history"][-1]["event_type"], "revert")
         self._assert_opl_data_immutable()
 
         u1_again = self.db.revert_last_refinement(self.opl_id, self.user_id)
@@ -820,7 +819,7 @@ class TestRefinementMemory(_DBConfigPatchMixin, unittest.TestCase):
         assert raw is not None
         history = raw["refinement_history"]
         self.assertEqual(
-            [(h.get("type"), h.get("reverted", False)) for h in history],
+            [(h.get("event_type"), h.get("reverted", False)) for h in history],
             [
                 ("refine", False),  # #1 active
                 ("refine", True),   # #2 reverted
@@ -856,10 +855,10 @@ class TestRefinementMemory(_DBConfigPatchMixin, unittest.TestCase):
 
         raw = self.coll.raw_doc(self.opl_id)
         assert raw is not None
-        refine_entries = [h for h in raw["refinement_history"] if h.get("type") == "refine"]
+        refine_entries = [h for h in raw["refinement_history"] if h.get("event_type") == "refine"]
         self.assertEqual(len(refine_entries), 2)
         self.assertTrue(all(h.get("reverted") is True for h in refine_entries))
-        self.assertEqual(raw["refinement_history"][-1]["type"], "reset")
+        self.assertEqual(raw["refinement_history"][-1]["event_type"], "reset")
         self._assert_opl_data_immutable()
 
         # Cannot reset again when already at iteration 0.
@@ -1252,28 +1251,28 @@ class TestRefinementService(_DBConfigPatchMixin, unittest.TestCase):
         for i in range(1, 56):
             entry = _make_history_entry(f"Turn {i} request")
             entry["iteration"] = i
-            entry["type"] = "refine"
+            entry["event_type"] = "refine"
             entry["reverted"] = False
             seeded_history.append(entry)
 
         reverted_entry = _make_history_entry("Reverted secret change")
         reverted_entry["iteration"] = 99
-        reverted_entry["type"] = "refine"
+        reverted_entry["event_type"] = "refine"
         reverted_entry["reverted"] = True
         seeded_history.insert(10, reverted_entry)
         seeded_history.insert(
             11,
             {
-                "type": "revert",
-                "message": "SENTINEL_REVERT_ENTRY",
+                "event_type": "revert",
+                "assistant_message": "SENTINEL_REVERT_ENTRY",
                 "reverted": False,
             },
         )
         seeded_history.insert(
             12,
             {
-                "type": "reset",
-                "message": "SENTINEL_RESET_ENTRY",
+                "event_type": "reset",
+                "assistant_message": "SENTINEL_RESET_ENTRY",
                 "reverted": False,
             },
         )
@@ -1369,6 +1368,54 @@ class TestRefinementService(_DBConfigPatchMixin, unittest.TestCase):
                 break
             time.sleep(0.05)
 
+        self._assert_all_temp_dirs_cleaned()
+
+    def test_on_zip_saved_skipped_when_db_save_fails(self) -> None:
+        verifier = FakeVerifier(passed=True)
+        callback_called = False
+
+        def on_zip_saved(_zip_bytes: bytes, _filename: str) -> str:
+            nonlocal callback_called
+            callback_called = True
+            return "should-not-happen"
+
+        def script(_tools: dict[str, Callable[..., Any]], _prompt: str) -> list[Any]:
+            return [_make_adk_event(("No changes.", False))]
+
+        service = self._make_service(verifier=verifier, script=script)
+        with mock.patch.object(
+            self.db,
+            "save_refinement_iteration",
+            return_value={"status": "error", "message": "disk full"},
+        ):
+            events = list(
+                service.refine_stream(
+                    self.opl_id,
+                    self.user_id,
+                    "Save fails",
+                    on_zip_saved=on_zip_saved,
+                )
+            )
+        self.assertFalse(callback_called)
+        err_events = [e for e in events if e.get("type") == "error"]
+        self.assertTrue(err_events)
+        self.assertIn("disk full", err_events[0]["message"])
+        self._assert_all_temp_dirs_cleaned()
+
+    def test_fallback_verification_exception_is_handled_gracefully(self) -> None:
+        class ExplodingVerifier:
+            def verify_project(self, _workspace: RefinementWorkspace, **_kwargs: Any) -> dict[str, Any]:
+                raise RuntimeError("verifier crashed")
+
+        def script(_tools: dict[str, Callable[..., Any]], _prompt: str) -> list[Any]:
+            return [_make_adk_event(("Skipped verify.", False))]
+
+        service = self._make_service(verifier=ExplodingVerifier(), script=script)  # type: ignore[arg-type]
+        events = list(service.refine_stream(self.opl_id, self.user_id, "Edit without verify"))
+        done = [e for e in events if e.get("type") == "done"]
+        self.assertEqual(len(done), 1)
+        self.assertFalse(done[0]["verification"]["passed"])
+        self.assertTrue(any("verifier crashed" in msg for msg in done[0]["verification"]["errors"]))
         self._assert_all_temp_dirs_cleaned()
 
 
