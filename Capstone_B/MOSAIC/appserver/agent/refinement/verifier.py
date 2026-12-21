@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -12,11 +13,18 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from agent.tool_helpers.js_syntax import check_js_syntax
 
@@ -31,6 +39,83 @@ _BOOT_READY_PREFIX = "__REFINE_BOOT_READY__:"
 _LOG_TAIL_LIMIT = 2000
 
 _DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / ".refine_cache"
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thread_lock(lock_key: str) -> threading.Lock:
+    """Return a stable per-key ``threading.Lock`` keyed by resolved lock path."""
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[lock_key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _cache_key_lock(cache_dir: Path, lock_name: str, *, timeout: float) -> Iterator[None]:
+    """Serialize concurrent thread and process access to a single cache entry."""
+    lock_path = cache_dir / ".locks" / f"{lock_name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = os.path.normcase(os.path.abspath(lock_path))
+    t_lock = _get_thread_lock(lock_key)
+
+    deadline = time.monotonic() + max(timeout, 0.0)
+    remaining = max(deadline - time.monotonic(), 0.0)
+    if not t_lock.acquire(timeout=remaining):
+        raise TimeoutError(f"Timed out waiting for cache lock '{lock_name}' after {timeout:.1f}s.")
+
+    fh = None
+    file_locked = False
+    try:
+        fh = open(lock_path, "a+b")
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+
+        while True:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for file lock '{lock_name}' after {timeout:.1f}s."
+                    )
+                time.sleep(0.05)
+
+        yield
+    finally:
+        if fh is not None:
+            if file_locked:
+                try:
+                    if os.name == "nt":
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        t_lock.release()
+
+
+def _write_ready_marker(ready_marker: Path) -> None:
+    """Atomically write the cache entry ``.ready`` marker file."""
+    tmp_marker = ready_marker.with_suffix(".ready.tmp")
+    tmp_marker.write_text("ok\n", encoding="utf-8")
+    os.replace(tmp_marker, ready_marker)
 
 _FLASK_RUNNER_CODE = r"""
 import importlib.util
@@ -729,41 +814,53 @@ class ProjectVerifier:
         if cached_nm.is_dir() and ready_marker.is_file():
             details["node_cache_hit"] = True
         else:
-            details["node_cache_hit"] = False
-            shutil.rmtree(cache_entry, ignore_errors=True)
-            cache_entry.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(pkg_path, cache_entry / "package.json")
-            if lock_path.is_file():
-                shutil.copy2(lock_path, cache_entry / "package-lock.json")
-
+            lock_timeout = max(self.install_timeout, 30)
             try:
-                install_rc, install_tail, install_timed_out = _run_with_tree_timeout(
-                    [npm_cmd, "install", "--no-audit", "--no-fund"],
-                    cwd=cache_entry,
-                    timeout=self.install_timeout,
-                    env=env,
-                )
-            except OSError as exc:
-                details["build_output_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
-                errors.append(f"Frontend npm install failed to execute: {exc}")
-                shutil.rmtree(cache_entry, ignore_errors=True)
-                return False
+                with _cache_key_lock(self.cache_dir, f"node_{key}", timeout=lock_timeout):
+                    if cached_nm.is_dir() and ready_marker.is_file():
+                        details["node_cache_hit"] = True
+                    else:
+                        details["node_cache_hit"] = False
+                        shutil.rmtree(cache_entry, ignore_errors=True)
+                        cache_entry.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(pkg_path, cache_entry / "package.json")
+                        if lock_path.is_file():
+                            shutil.copy2(lock_path, cache_entry / "package-lock.json")
 
-            if install_timed_out:
-                details["build_output_tail"] = install_tail
-                errors.append(f"Frontend npm install timed out after {self.install_timeout}s.")
-                shutil.rmtree(cache_entry, ignore_errors=True)
-                return False
+                        try:
+                            install_rc, install_tail, install_timed_out = _run_with_tree_timeout(
+                                [npm_cmd, "install", "--no-audit", "--no-fund"],
+                                cwd=cache_entry,
+                                timeout=self.install_timeout,
+                                env=env,
+                            )
+                        except OSError as exc:
+                            details["build_output_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
+                            errors.append(f"Frontend npm install failed to execute: {exc}")
+                            shutil.rmtree(cache_entry, ignore_errors=True)
+                            return False
 
-            if install_rc != 0 or not cached_nm.is_dir():
-                details["build_output_tail"] = install_tail
-                errors.append(
-                    f"Frontend npm install failed with exit code {install_rc}."
-                )
-                shutil.rmtree(cache_entry, ignore_errors=True)
-                return False
+                        if install_timed_out:
+                            details["build_output_tail"] = install_tail
+                            errors.append(
+                                f"Frontend npm install timed out after {self.install_timeout}s."
+                            )
+                            shutil.rmtree(cache_entry, ignore_errors=True)
+                            return False
 
-            ready_marker.write_text("ok\n", encoding="utf-8")
+                        if install_rc != 0 or not cached_nm.is_dir():
+                            details["build_output_tail"] = install_tail
+                            errors.append(
+                                f"Frontend npm install failed with exit code {install_rc}."
+                            )
+                            shutil.rmtree(cache_entry, ignore_errors=True)
+                            return False
+
+                        _write_ready_marker(ready_marker)
+            except TimeoutError as exc:
+                details["node_cache_hit"] = False
+                errors.append(f"Frontend build cache lock failed: {exc}")
+                return False
 
         nm_link = frontend_dir / "node_modules"
         if _is_link_or_junction(nm_link):
@@ -852,71 +949,87 @@ class ProjectVerifier:
         if venv_python.is_file() and ready_marker.is_file():
             details["venv_cache_hit"] = True
         else:
-            details["venv_cache_hit"] = False
-            shutil.rmtree(cache_entry, ignore_errors=True)
-            cache_entry.parent.mkdir(parents=True, exist_ok=True)
-
+            lock_timeout = max(self.install_timeout, 30)
             try:
-                venv_proc = subprocess.run(
-                    [sys.executable, "-m", "venv", str(cache_entry)],
-                    timeout=self.install_timeout,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=env,
-                )
-            except subprocess.TimeoutExpired as exc:
-                details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
-                errors.append(f"Backend venv creation timed out after {self.install_timeout}s.")
-                shutil.rmtree(cache_entry, ignore_errors=True)
+                with _cache_key_lock(self.cache_dir, f"venv_{key}", timeout=lock_timeout):
+                    if venv_python.is_file() and ready_marker.is_file():
+                        details["venv_cache_hit"] = True
+                    else:
+                        details["venv_cache_hit"] = False
+                        shutil.rmtree(cache_entry, ignore_errors=True)
+                        cache_entry.parent.mkdir(parents=True, exist_ok=True)
+
+                        try:
+                            venv_proc = subprocess.run(
+                                [sys.executable, "-m", "venv", str(cache_entry)],
+                                timeout=self.install_timeout,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                env=env,
+                            )
+                        except subprocess.TimeoutExpired as exc:
+                            details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
+                            errors.append(
+                                f"Backend venv creation timed out after {self.install_timeout}s."
+                            )
+                            shutil.rmtree(cache_entry, ignore_errors=True)
+                            return (False, None)
+                        except OSError as exc:
+                            details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
+                            errors.append(f"Backend venv creation failed: {exc}")
+                            shutil.rmtree(cache_entry, ignore_errors=True)
+                            return (False, None)
+
+                        if venv_proc.returncode != 0 or not venv_python.is_file():
+                            details["boot_log_tail"] = _coerce_output_tail(venv_proc.stdout)
+                            errors.append(
+                                f"Backend venv creation failed with exit code {venv_proc.returncode}."
+                            )
+                            shutil.rmtree(cache_entry, ignore_errors=True)
+                            return (False, None)
+
+                        if _requirements_has_packages(req_path):
+                            try:
+                                pip_proc = subprocess.run(
+                                    [str(venv_python), "-m", "pip", "install", "-r", str(req_path)],
+                                    cwd=str(backend_dir),
+                                    timeout=self.install_timeout,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
+                                    env=env,
+                                )
+                            except subprocess.TimeoutExpired as exc:
+                                details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
+                                errors.append(
+                                    f"Backend pip install timed out after {self.install_timeout}s."
+                                )
+                                shutil.rmtree(cache_entry, ignore_errors=True)
+                                return (False, None)
+                            except OSError as exc:
+                                details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
+                                errors.append(f"Backend pip install failed to execute: {exc}")
+                                shutil.rmtree(cache_entry, ignore_errors=True)
+                                return (False, None)
+
+                            if pip_proc.returncode != 0:
+                                details["boot_log_tail"] = _coerce_output_tail(pip_proc.stdout)
+                                errors.append(
+                                    f"Backend pip install failed with exit code {pip_proc.returncode}."
+                                )
+                                shutil.rmtree(cache_entry, ignore_errors=True)
+                                return (False, None)
+
+                        _write_ready_marker(ready_marker)
+            except TimeoutError as exc:
+                details["venv_cache_hit"] = False
+                errors.append(f"Backend cache lock failed: {exc}")
                 return (False, None)
-            except OSError as exc:
-                details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
-                errors.append(f"Backend venv creation failed: {exc}")
-                shutil.rmtree(cache_entry, ignore_errors=True)
-                return (False, None)
-
-            if venv_proc.returncode != 0 or not venv_python.is_file():
-                details["boot_log_tail"] = _coerce_output_tail(venv_proc.stdout)
-                errors.append(f"Backend venv creation failed with exit code {venv_proc.returncode}.")
-                shutil.rmtree(cache_entry, ignore_errors=True)
-                return (False, None)
-
-            if _requirements_has_packages(req_path):
-                try:
-                    pip_proc = subprocess.run(
-                        [str(venv_python), "-m", "pip", "install", "-r", str(req_path)],
-                        cwd=str(backend_dir),
-                        timeout=self.install_timeout,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        env=env,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    details["boot_log_tail"] = _coerce_output_tail(exc.stdout)
-                    errors.append(f"Backend pip install timed out after {self.install_timeout}s.")
-                    shutil.rmtree(cache_entry, ignore_errors=True)
-                    return (False, None)
-                except OSError as exc:
-                    details["boot_log_tail"] = str(exc)[-_LOG_TAIL_LIMIT:]
-                    errors.append(f"Backend pip install failed to execute: {exc}")
-                    shutil.rmtree(cache_entry, ignore_errors=True)
-                    return (False, None)
-
-                if pip_proc.returncode != 0:
-                    details["boot_log_tail"] = _coerce_output_tail(pip_proc.stdout)
-                    errors.append(
-                        f"Backend pip install failed with exit code {pip_proc.returncode}."
-                    )
-                    shutil.rmtree(cache_entry, ignore_errors=True)
-                    return (False, None)
-
-            ready_marker.write_text("ok\n", encoding="utf-8")
 
         tmp_log = tempfile.NamedTemporaryFile(mode="wb", delete=False, suffix=".log")
         log_path = Path(tmp_log.name)
