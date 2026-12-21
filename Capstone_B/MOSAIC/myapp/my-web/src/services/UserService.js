@@ -336,6 +336,9 @@ export const streamRefineProject = async ({
     oplId,
     userId,
     message,
+    runBrowserCheck = true,
+    model,
+    visionModel,
     onProgress,
     onDone,
     onError,
@@ -348,13 +351,25 @@ export const streamRefineProject = async ({
         throw new Error("Refinement message is required");
     }
 
+    const payload = {
+        user_id: userId,
+        message,
+        run_browser_check: Boolean(runBrowserCheck),
+    };
+    if (typeof model === "string" && model.trim()) {
+        payload.model = model.trim();
+    }
+    if (typeof visionModel === "string" && visionModel.trim()) {
+        payload.vision_model = visionModel.trim();
+    }
+
     const response = await fetch(`${API_URL}/refine/${encodeURIComponent(oplId)}/chat`, {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
             Accept: "text/event-stream",
         },
-        body: JSON.stringify({ user_id: userId, message }),
+        body: JSON.stringify(payload),
         signal,
     });
 
@@ -372,6 +387,14 @@ export const streamRefineProject = async ({
     }
 
     return await consumeSseStream(response, { onProgress, onDone, onError });
+};
+
+export const getRefinementScreenshotUrl = (oplId, iteration, userId) => {
+    if (!oplId || !userId || iteration === null || iteration === undefined) {
+        return "";
+    }
+    const params = new URLSearchParams({ user_id: userId });
+    return `${API_URL}/refine/${encodeURIComponent(oplId)}/screenshot/${encodeURIComponent(iteration)}?${params}`;
 };
 
 export const revertLastRefinement = async (oplId, userId, { signal } = {}) => {
