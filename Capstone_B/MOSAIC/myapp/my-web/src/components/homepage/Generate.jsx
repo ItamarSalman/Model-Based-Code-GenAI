@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { streamGenerateProject, downloadGeneratedProject, getOplEvaluation, launchProjectInVscode } from "../../services/UserService";
 import OpenInVscodeButton from "../OpenInVscodeButton";
 import { isLocalhost } from "../../utils/isLocalhost";
+import RefinementChat from "./RefinementChat";
 
 const DEFAULT_STEP_WEIGHTS = {
     init: 5,
@@ -372,6 +373,22 @@ const Generate = () => {
         };
     }, [oplId, userId, filename]);
 
+    const handleProjectUpdated = ({ downloadId, filename: nextFilename, evaluation: nextEvaluation }) => {
+        if (downloadId) {
+            setPendingDownload((prev) => ({
+                downloadId,
+                filename: nextFilename || prev?.filename || projectFileName,
+            }));
+        }
+        if (nextFilename) {
+            setProjectFileName(nextFilename);
+        }
+        if (nextEvaluation && typeof nextEvaluation === "object") {
+            setEvaluation(nextEvaluation);
+            setEvaluationWarning("");
+        }
+    };
+
     const retryDownload = async () => {
         if (!pendingDownload) return;
 
@@ -413,7 +430,7 @@ const Generate = () => {
                     </p>
                 </div>
 
-                <div className="mx-auto w-full max-w-3xl rounded-[2.5rem] border border-violet-100 bg-white/70 p-10 shadow-2xl shadow-violet-100/30 backdrop-blur-xl">
+                <div className={`mx-auto w-full ${isComplete && !error ? "max-w-6xl p-6 sm:p-8 lg:p-10" : "max-w-3xl p-10"} rounded-[2.5rem] border border-violet-100 bg-white/70 shadow-2xl shadow-violet-100/30 backdrop-blur-xl`}>
                     {error && (
                         <div className="space-y-6 text-center">
                             <div className="whitespace-pre-wrap rounded-2xl border border-rose-200 bg-rose-50 px-5 py-4 text-left text-sm text-rose-700">
@@ -459,104 +476,117 @@ const Generate = () => {
                     )}
 
                     {isComplete && !error && (
-                        <div className="space-y-8">
-                            <div className="text-center">
-                                <div className="mx-auto mb-4 flex h-20 w-20 items-center justify-center rounded-full bg-emerald-100 text-4xl">
-                                    🎉
+                        <div className="grid gap-8 lg:grid-cols-12 lg:items-start">
+                            <div className="space-y-8 lg:col-span-5">
+                                <div className="text-center">
+                                    <div className="mx-auto mb-4 flex h-20 w-20 items-center justify-center rounded-full bg-emerald-100 text-4xl">
+                                        🎉
+                                    </div>
+                                    <h2 className="text-2xl font-bold text-slate-800">
+                                        Congratulations!
+                                    </h2>
+                                    <p className="mt-2 text-slate-500">
+                                        Your project <span className="font-semibold text-violet-600">{projectFileName}</span> has been generated and downloaded.
+                                    </p>
+                                    {pendingDownload && (
+                                        <div className="mt-4 flex flex-col items-center gap-3">
+                                            <OpenInVscodeButton
+                                                className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-8 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-200/40 transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
+                                                launch={() =>
+                                                    launchProjectInVscode(pendingDownload.downloadId, userId)
+                                                }
+                                                disabled={!userId}
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={retryDownload}
+                                                className="text-sm font-medium text-violet-600 underline-offset-2 hover:underline"
+                                            >
+                                                Download again
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
-                                <h2 className="text-2xl font-bold text-slate-800">
-                                    Congratulations!
-                                </h2>
-                                <p className="mt-2 text-slate-500">
-                                    Your project <span className="font-semibold text-violet-600">{projectFileName}</span> has been generated and downloaded.
-                                </p>
-                                {pendingDownload && (
-                                    <div className="mt-4 flex flex-col items-center gap-3">
-                                        <OpenInVscodeButton
-                                            className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-8 py-3 text-sm font-semibold text-white shadow-lg shadow-violet-200/40 transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
-                                            launch={() =>
-                                                launchProjectInVscode(pendingDownload.downloadId, userId)
-                                            }
-                                            disabled={!userId}
-                                        />
-                                        <button
-                                            type="button"
-                                            onClick={retryDownload}
-                                            className="text-sm font-medium text-violet-600 underline-offset-2 hover:underline"
-                                        >
-                                            Download again
-                                        </button>
+
+                                {evaluationWarning && !evaluation && (
+                                    <div className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-800">
+                                        {evaluationWarning}
                                     </div>
                                 )}
-                            </div>
 
-                            {evaluationWarning && !evaluation && (
-                                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-800">
-                                    {evaluationWarning}
-                                </div>
-                            )}
-
-                            {evaluation && (
-                                <div>
-                                    <h3 className="mb-4 text-sm font-semibold uppercase tracking-wide text-slate-500">
-                                        Evaluation Results
-                                    </h3>
-                                    <div className="grid grid-cols-2 gap-6 sm:grid-cols-4">
-                                        {SCORE_METRICS.map(({ key, label, color, trackColor }) => (
-                                            <ScoreCircle
-                                                key={key}
-                                                label={label}
-                                                value={evaluation[key]}
-                                                color={color}
-                                                trackColor={trackColor}
-                                            />
-                                        ))}
+                                {evaluation && (
+                                    <div>
+                                        <h3 className="mb-4 text-sm font-semibold uppercase tracking-wide text-slate-500">
+                                            Evaluation Results
+                                        </h3>
+                                        <div className="grid grid-cols-2 gap-5">
+                                            {SCORE_METRICS.map(({ key, label, color, trackColor }) => (
+                                                <ScoreCircle
+                                                    key={key}
+                                                    label={label}
+                                                    value={evaluation[key]}
+                                                    color={color}
+                                                    trackColor={trackColor}
+                                                />
+                                            ))}
+                                        </div>
                                     </div>
-                                </div>
-                            )}
+                                )}
 
-                            <div className="rounded-2xl border border-violet-100 bg-violet-50/40 p-6">
-                                <h3 className="mb-4 text-sm font-semibold uppercase tracking-wide text-violet-600">
-                                    Next Steps
-                                </h3>
-                                <ol className="space-y-3 text-sm text-slate-600">
-                                    {isLocalhost() ? (
+                                <div className="rounded-2xl border border-violet-100 bg-violet-50/40 p-6">
+                                    <h3 className="mb-4 text-sm font-semibold uppercase tracking-wide text-violet-600">
+                                        Next Steps
+                                    </h3>
+                                    <ol className="space-y-3 text-sm text-slate-600">
+                                        {isLocalhost() ? (
+                                            <li className="flex gap-3">
+                                                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">1</span>
+                                                Click <span className="font-semibold text-violet-600">Open in VS Code</span> to extract the project, open it in VS Code, and start the frontend and backend dev servers.
+                                            </li>
+                                        ) : (
+                                            <li className="flex gap-3">
+                                                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">1</span>
+                                                Extract the downloaded zip and open the project folder in your editor.
+                                            </li>
+                                        )}
                                         <li className="flex gap-3">
-                                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">1</span>
-                                            Click <span className="font-semibold text-violet-600">Open in VS Code</span> to extract the project, open it in VS Code, and start the frontend and backend dev servers.
+                                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">2</span>
+                                            If needed, run <code className="rounded bg-white px-1.5 py-0.5 text-xs">npm install</code> in <code className="rounded bg-white px-1.5 py-0.5 text-xs">frontend/</code> and <code className="rounded bg-white px-1.5 py-0.5 text-xs">pip install -r requirements.txt</code> in <code className="rounded bg-white px-1.5 py-0.5 text-xs">backend/</code>{isLocalhost() ? " before the dev servers start" : ""}.
                                         </li>
-                                    ) : (
                                         <li className="flex gap-3">
-                                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">1</span>
-                                            Extract the downloaded zip and open the project folder in your editor.
+                                            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">3</span>
+                                            {isLocalhost()
+                                                ? "Open the app in your browser (usually http://localhost:5173) and verify it matches your OPL specification."
+                                                : "Start the frontend and backend dev servers, then open the app in your browser and verify it matches your OPL specification."}
                                         </li>
-                                    )}
-                                    <li className="flex gap-3">
-                                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">2</span>
-                                        If needed, run <code className="rounded bg-white px-1.5 py-0.5 text-xs">npm install</code> in <code className="rounded bg-white px-1.5 py-0.5 text-xs">frontend/</code> and <code className="rounded bg-white px-1.5 py-0.5 text-xs">pip install -r requirements.txt</code> in <code className="rounded bg-white px-1.5 py-0.5 text-xs">backend/</code>{isLocalhost() ? " before the dev servers start" : ""}.
-                                    </li>
-                                    <li className="flex gap-3">
-                                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-violet-200 text-xs font-bold text-violet-700">3</span>
-                                        {isLocalhost()
-                                            ? "Open the app in your browser (usually http://localhost:5173) and verify it matches your OPL specification."
-                                            : "Start the frontend and backend dev servers, then open the app in your browser and verify it matches your OPL specification."}
-                                    </li>
-                                </ol>
+                                    </ol>
+                                </div>
+
+                                <div className="flex justify-center gap-3">
+                                    <button
+                                        onClick={() => navigate("/newproject")}
+                                        className="rounded-2xl border border-violet-200 bg-white px-8 py-3 text-sm font-semibold text-violet-600 transition hover:bg-violet-50"
+                                    >
+                                        New Project
+                                    </button>
+                                    <button
+                                        onClick={() => navigate("/profile")}
+                                        className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-8 py-3 text-sm font-semibold text-white shadow-lg"
+                                    >
+                                        View Profile
+                                    </button>
+                                </div>
                             </div>
 
-                            <div className="flex justify-center gap-3">
-                                <button
-                                    onClick={() => navigate("/newproject")}
-                                    className="rounded-2xl border border-violet-200 bg-white px-8 py-3 text-sm font-semibold text-violet-600 transition hover:bg-violet-50"
-                                >
-                                    New Project
-                                </button>
-                                <button
-                                    onClick={() => navigate("/profile")}
-                                    className="rounded-2xl bg-gradient-to-r from-violet-400 to-fuchsia-400 px-8 py-3 text-sm font-semibold text-white shadow-lg"
-                                >
-                                    View Profile
-                                </button>
+                            <div className="h-[640px] lg:sticky lg:top-8 lg:col-span-7 lg:h-[calc(100vh-10rem)] lg:max-h-[820px] lg:min-h-[540px]">
+                                <RefinementChat
+                                    key={oplId}
+                                    oplId={oplId}
+                                    userId={userId}
+                                    filename={projectFileName}
+                                    downloadId={pendingDownload?.downloadId || null}
+                                    onProjectUpdated={handleProjectUpdated}
+                                />
                             </div>
                         </div>
                     )}

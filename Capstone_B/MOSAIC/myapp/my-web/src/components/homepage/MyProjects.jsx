@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getMyProjects, getProjectOpl, downloadStoredProject, launchStoredProjectInVscode } from "../../services/UserService";
 import OpenInVscodeButton from "../OpenInVscodeButton";
+import RefinementChat from "./RefinementChat";
 
 const PAGE_SIZE = 15;
 
@@ -62,6 +63,17 @@ const MyProjects = () => {
     const [oplError, setOplError] = useState("");
     const [downloadingId, setDownloadingId] = useState(null);
     const [downloadError, setDownloadError] = useState("");
+    const [userId] = useState(() => {
+        try {
+            const storedUser = localStorage.getItem("user");
+            if (!storedUser) return "";
+            const parsed = JSON.parse(storedUser);
+            return parsed?.id || "";
+        } catch {
+            return "";
+        }
+    });
+    const [activeTab, setActiveTab] = useState("opl");
 
     const userIdRef = useRef(null);
     const oplCacheRef = useRef({});
@@ -71,6 +83,38 @@ const MyProjects = () => {
     const loadingMoreRef = useRef(false);
 
     const hasMore = projects.length < total;
+    const selectedProject = projects.find((p) => p.id === selectedId) || null;
+
+    const handleProjectUpdated = useCallback((projectId, update = {}) => {
+        setProjects((prev) =>
+            prev.map((project) => {
+                if (project.id !== projectId) return project;
+                const next = { ...project };
+                if (update.evaluation && typeof update.evaluation === "object") {
+                    for (const key of [
+                        "overall_score",
+                        "graph_coverage_score",
+                        "syntax_score",
+                        "exec_score",
+                    ]) {
+                        if (update.evaluation[key] !== undefined) {
+                            next[key] = update.evaluation[key];
+                        }
+                    }
+                }
+                if (update.refinementIterations !== undefined) {
+                    next.refinement_iterations = update.refinementIterations;
+                }
+                if (update.activeIteration !== undefined) {
+                    next.active_iteration = update.activeIteration;
+                }
+                if (update.revertCount !== undefined) {
+                    next.revert_count = update.revertCount;
+                }
+                return next;
+            })
+        );
+    }, []);
 
     const loadOplContent = useCallback(async (projectId) => {
         if (!userIdRef.current) return;
@@ -187,14 +231,27 @@ const MyProjects = () => {
         if (expandedId === project.id && selectedId === project.id) {
             setSelectedId(null);
             setExpandedId(null);
+            setActiveTab("opl");
             setOplContent("");
             setOplError("");
             setDownloadError("");
             return;
         }
 
+        if (!project.has_generated_code) {
+            setActiveTab("opl");
+        }
         setSelectedId(project.id);
         setExpandedId(project.id);
+        setDownloadError("");
+        loadOplContent(project.id);
+    };
+
+    const handleOpenRefine = (e, project) => {
+        e.stopPropagation();
+        setSelectedId(project.id);
+        setExpandedId(project.id);
+        setActiveTab("refine");
         setDownloadError("");
         loadOplContent(project.id);
     };
@@ -298,6 +355,21 @@ const MyProjects = () => {
                                                             <p className="mt-1 text-xs text-slate-400">
                                                                 {formatDate(project.created_at)}
                                                             </p>
+                                                            {(project.refinement_iterations || 0) > 0 && (
+                                                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                                                    <span className="inline-flex items-center rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[11px] font-medium text-violet-700">
+                                                                        {project.active_iteration > 0
+                                                                            ? `v${project.active_iteration}`
+                                                                            : "Original"}
+                                                                    </span>
+                                                                    <span className="inline-flex items-center rounded-full border border-fuchsia-200 bg-fuchsia-50 px-2 py-0.5 text-[11px] font-medium text-fuchsia-700">
+                                                                        {project.refinement_iterations}{" "}
+                                                                        {project.refinement_iterations === 1
+                                                                            ? "refinement"
+                                                                            : "refinements"}
+                                                                    </span>
+                                                                </div>
+                                                            )}
                                                         </div>
                                                         <span
                                                             className={`shrink-0 text-violet-400 transition-transform ${
@@ -358,6 +430,15 @@ const MyProjects = () => {
                                                                           : "No project generated"}
                                                                 </button>
 
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => handleOpenRefine(e, project)}
+                                                                    disabled={!project.has_generated_code}
+                                                                    className="rounded-2xl border border-violet-300 bg-violet-50 px-5 py-3 text-sm font-semibold text-violet-700 transition hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-60"
+                                                                >
+                                                                    Refine (Chat)
+                                                                </button>
+
                                                                 <OpenInVscodeButton
                                                                     launch={() =>
                                                                         launchStoredProjectInVscode(
@@ -385,25 +466,71 @@ const MyProjects = () => {
                                 </div>
 
                                 <div className="flex min-h-0 flex-col">
-                                    <label className="mb-2 block shrink-0 text-xs font-medium uppercase tracking-wide text-slate-500">
-                                        OPL content
-                                    </label>
-                                    <div className="min-h-0 flex-1 overflow-auto rounded-2xl border border-violet-100 bg-white/80">
-                                        {isOplLoading ? (
-                                            <Spinner small label="Loading OPL content..." />
-                                        ) : oplError ? (
-                                            <p className="p-4 text-sm text-rose-600">{oplError}</p>
-                                        ) : oplContent ? (
-                                            <pre className="min-w-max whitespace-pre p-4 text-sm text-slate-700">
-                                                {oplContent}
-                                            </pre>
-                                        ) : (
-                                            <p className="p-4 text-sm text-slate-400">
-                                                Select a project to view its OPL content. Click again to
-                                                close.
-                                            </p>
-                                        )}
+                                    <div
+                                        role="tablist"
+                                        aria-label="Project panel view"
+                                        className="mb-3 inline-flex shrink-0 self-start rounded-2xl border border-violet-100 bg-violet-50/60 p-1"
+                                    >
+                                        <button
+                                            type="button"
+                                            role="tab"
+                                            aria-selected={activeTab === "opl"}
+                                            onClick={() => setActiveTab("opl")}
+                                            className={`rounded-xl px-4 py-1.5 text-xs font-semibold uppercase tracking-wide transition ${
+                                                activeTab === "opl"
+                                                    ? "bg-white text-violet-700 shadow-sm"
+                                                    : "text-slate-500 hover:text-violet-600"
+                                            }`}
+                                        >
+                                            OPL Content
+                                        </button>
+                                        <button
+                                            type="button"
+                                            role="tab"
+                                            aria-selected={activeTab === "refine"}
+                                            onClick={() => setActiveTab("refine")}
+                                            disabled={!selectedProject?.has_generated_code}
+                                            className={`rounded-xl px-4 py-1.5 text-xs font-semibold uppercase tracking-wide transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                                                activeTab === "refine"
+                                                    ? "bg-white text-violet-700 shadow-sm"
+                                                    : "text-slate-500 hover:text-violet-600"
+                                            }`}
+                                        >
+                                            Refine App (Chat)
+                                        </button>
                                     </div>
+                                    {activeTab === "refine" && selectedProject?.has_generated_code ? (
+                                        <div className="flex min-h-0 flex-1 flex-col">
+                                            <RefinementChat
+                                                key={selectedProject.id}
+                                                oplId={selectedProject.id}
+                                                userId={userId}
+                                                filename={toZipFilename(selectedProject.file_name)}
+                                                downloadId={null}
+                                                onProjectUpdated={(update) =>
+                                                    handleProjectUpdated(selectedProject.id, update)
+                                                }
+                                                compact
+                                            />
+                                        </div>
+                                    ) : (
+                                        <div className="min-h-0 flex-1 overflow-auto rounded-2xl border border-violet-100 bg-white/80">
+                                            {isOplLoading ? (
+                                                <Spinner small label="Loading OPL content..." />
+                                            ) : oplError ? (
+                                                <p className="p-4 text-sm text-rose-600">{oplError}</p>
+                                            ) : oplContent ? (
+                                                <pre className="min-w-max whitespace-pre p-4 text-sm text-slate-700">
+                                                    {oplContent}
+                                                </pre>
+                                            ) : (
+                                                <p className="p-4 text-sm text-slate-400">
+                                                    Select a project to view its OPL content. Click again to
+                                                    close.
+                                                </p>
+                                            )}
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         </div>
